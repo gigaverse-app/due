@@ -998,7 +998,12 @@ def assert_statement_costs[W: UniverseDurableWork, ResultT](
         if path == "idle tick":
             shapes = Counter(statement_shapes(tick))
         elif path == "per owed row":
-            shapes = marginal_statement_shapes(make_owed=make_owed, run_tick=tick, remaining=waiting)
+            # A tick takes one page, so both backlogs must fit the capability's dispatch limit.
+            # A limit of one compares an empty tick with a tick over one row.
+            large = min(3, capability.policy.dispatch_limit)
+            shapes = marginal_statement_shapes(
+                make_owed=make_owed, run_tick=tick, remaining=waiting, small=min(1, large - 1), large=large
+            )
         else:
             deliver()
             shapes = deliver()
