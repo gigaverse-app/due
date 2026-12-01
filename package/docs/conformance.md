@@ -379,8 +379,11 @@ contract. They bind only `make_work`, `delivery` and the environment you already
 declare, with two requirements: a row from `make_work` must be dispatchable once
 aged (otherwise the per-row case fails, rather than recording a cost of taking
 nothing), and the `delivery` binding must be re-enterable, because the warm-up
-and the measured delivery each enter it. Statement counts are deterministic and
-say nothing about time or CPU; keep those to a benchmark.
+and the measured delivery each enter it. The per-row case compares backlogs of
+one and three rows, or fewer when the policy's dispatch limit is smaller, since a
+tick takes one page: one and two rows for a limit of two, and an empty tick and
+one row for a limit of one. Statement counts are deterministic and say nothing
+about time or CPU; keep those to a benchmark.
 
 ## Prove the proof, and use exploration where it applies
 
