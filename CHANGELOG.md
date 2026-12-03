@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.14.2](https://github.com/gigaverse-app/due/compare/v0.14.1...v0.14.2) (2026-12-03)
+
+
+### Performance
+
+* **bulk:** fuse claim+attempt and inline receipt+completion into 2 commits ([#221](https://github.com/gigaverse-app/due/issues/221)) ([58204e5](https://github.com/gigaverse-app/due/commit/58204e53ccc4f21eea2fa7d68522051662f7d180))
+* **django:** renew self-owned work when entering a provider attempt ([#217](https://github.com/gigaverse-app/due/issues/217)) ([cb08c4a](https://github.com/gigaverse-app/due/commit/cb08c4a4daa137341bb6df0bd1dd01b8047de098))
+* **runtime:** fuse hot-path coordination SQL and cut Python overhead ([#218](https://github.com/gigaverse-app/due/issues/218)) ([060b4e4](https://github.com/gigaverse-app/due/commit/060b4e4487edf79782399ff872bf319196b1a4b6))
+
 ## [0.14.1](https://github.com/gigaverse-app/due/compare/v0.14.0...v0.14.1) (2026-12-01)
 
 
