@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="580" viewBox="0 0 1120 580" role="img" aria-labelledby="title desc">
+  <title id="title">Due Benchmarks Against Procrastinate and Bulk Execution Throughput Progression</title>
+  <desc id="desc">Two-panel quantitative bar chart starting at zero. Left panel compares wall time in milliseconds for a 20-book two-stage durable workflow: Procrastinate 3.10 at 2897.5 ms versus Due 0.14.1 (594.4 ms queued, 456.8 ms direct) and Due 0.14.2+ (318.4 ms queued, 295.6 ms direct, 9.1 to 9.8 times faster). Right panel shows Due inline bulk throughput on measure_execution.py jumping from 87.8 to 190.1 jobs/s at 1 worker and 188.3 to 720.1 jobs/s at 8 workers, plus 9-chunk wall time dropping from 182.3 ms to 43.7 ms.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", DejaVu Sans, Arial, sans-serif; }
+    .num { font-variant-numeric: tabular-nums; }
+  </style>
+
+  <rect width="1120" height="580" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#0f766e" font-size="12" font-weight="700" letter-spacing="1">BENCHMARK 1 · BLOWING PAST PROCRASTINATE &amp; SCALING DUE'S RUNTIME</text>
+  <text x="32" y="66" fill="#0f172a" font-size="22" font-weight="700">9.1–9.8× Faster Than Procrastinate on 2-Stage Books · 3.82× Faster Bulk Throughput</text>
+  <text x="32" y="88" fill="#475569" font-size="13">All quantitative bars start at zero. Measured against real PostgreSQL on identical workloads (gigaverse-app/due PR #218).</text>
+
+  <!-- LEFT PANEL: Procrastinate vs Due -->
+  <rect x="32" y="108" width="516" height="416" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="52" y="136" fill="#0f172a" font-size="15" font-weight="700">20-Book 2-Stage Workflow (index_book → publish_book)</text>
+  <text x="52" y="155" fill="#64748b" font-size="12">Wall time in milliseconds (lower is better) · Real PG + SQLite search index</text>
+
+  <!-- Gridlines Left (0, 1000, 2000, 3000 ms; x=160..520 => 360px => 0.12 px/ms) -->
+  <g stroke="#e2e8f0" stroke-width="1">
+    <line x1="160" y1="176" x2="160" y2="392"/>
+    <line x1="280" y1="176" x2="280" y2="392" stroke-dasharray="3 3"/>
+    <line x1="400" y1="176" x2="400" y2="392" stroke-dasharray="3 3"/>
+    <line x1="520" y1="176" x2="520" y2="392" stroke-dasharray="3 3"/>
+  </g>
+  <g fill="#64748b" font-size="10.5" text-anchor="middle" class="num">
+    <text x="160" y="408">0 ms</text>
+    <text x="280" y="408">1,000</text>
+    <text x="400" y="408">2,000</text>
+    <text x="520" y="408">3,000 ms</text>
+  </g>
+
+  <!-- Bars Left -->
+  <!-- Procrastinate 2897.5 ms -> 347.7 px -->
+  <text x="150" y="202" text-anchor="end" fill="#334155" font-size="12" font-weight="600">Procrastinate 3.10</text>
+  <text x="150" y="216" text-anchor="end" fill="#64748b" font-size="10.5">(atomic + recovery)</text>
+  <rect x="160" y="188" width="347.7" height="28" rx="4" fill="#94a3b8"/>
+  <text x="500" y="206" text-anchor="end" fill="#ffffff" font-size="11.5" font-weight="700" class="num">2,897.5 ms</text>
+
+  <!-- Due 0.14.1 queued 594.4 ms -> 71.3 px -->
+  <text x="150" y="246" text-anchor="end" fill="#334155" font-size="12">Due 0.14.1 (queued)</text>
+  <rect x="160" y="230" width="71.3" height="24" rx="4" fill="#f59e0b"/>
+  <text x="239" y="246" fill="#92400e" font-size="11.5" font-weight="600" class="num">594.4 ms (640 SQL)</text>
+
+  <!-- Due 0.14.1 direct 456.8 ms -> 54.8 px -->
+  <text x="150" y="284" text-anchor="end" fill="#334155" font-size="12">Due 0.14.1 (direct)</text>
+  <rect x="160" y="268" width="54.8" height="24" rx="4" fill="#fbbf24"/>
+  <text x="223" y="284" fill="#92400e" font-size="11.5" font-weight="600" class="num">456.8 ms (560 SQL)</text>
+
+  <!-- Due 0.14.2+ queued 318.4 ms -> 38.2 px -->
+  <text x="150" y="324" text-anchor="end" fill="#0f172a" font-size="12" font-weight="700">Due 0.14.2+ (queued)</text>
+  <rect x="160" y="308" width="38.2" height="26" rx="4" fill="#14b8a6"/>
+  <text x="206" y="325" fill="#0f766e" font-size="12" font-weight="700" class="num">318.4 ms · 9.1× faster (440 SQL)</text>
+
+  <!-- Due 0.14.2+ direct 295.6 ms -> 35.5 px -->
+  <text x="150" y="366" text-anchor="end" fill="#0f172a" font-size="12" font-weight="700">Due 0.14.2+ (direct)</text>
+  <rect x="160" y="350" width="35.5" height="26" rx="4" fill="#0f766e"/>
+  <text x="204" y="367" fill="#0f766e" font-size="12" font-weight="700" class="num">295.6 ms · 9.8× faster (440 SQL)</text>
+
+  <!-- Left caveat box -->
+  <rect x="52" y="424" width="476" height="82" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="64" y="443" fill="#0f172a" font-size="11.5" font-weight="700">Methodology &amp; Fairness Note</text>
+  <text x="64" y="460" fill="#475569" font-size="11">Both arms run the same Book model + SQLite index and pass the same 11-case</text>
+  <text x="64" y="475" fill="#475569" font-size="11">real-process crash &amp; rollback matrix (examples/comparison). Procrastinate pays</text>
+  <text x="64" y="490" fill="#475569" font-size="11">its async worker + PG LISTEN/NOTIFY loop; Due uses dedicated work tables.</text>
+
+  <!-- RIGHT PANEL: Due Bulk Throughput & 9-Chunk Latency -->
+  <rect x="564" y="108" width="524" height="416" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="584" y="136" fill="#0f172a" font-size="15" font-weight="700">Due Bulk Execution Scaling (measure_execution.py)</text>
+  <text x="584" y="155" fill="#64748b" font-size="12">Throughput in jobs/s (higher is better) · 96 chunks × 10 members, PG15</text>
+
+  <!-- Gridlines Right Top (0..750 jobs/s; x=712..1072 => 360px => 0.48 px/(jobs/s)) -->
+  <g stroke="#e2e8f0" stroke-width="1">
+    <line x1="712" y1="174" x2="712" y2="322"/>
+    <line x1="832" y1="174" x2="832" y2="322" stroke-dasharray="3 3"/>
+    <line x1="952" y1="174" x2="952" y2="322" stroke-dasharray="3 3"/>
+    <line x1="1072" y1="174" x2="1072" y2="322" stroke-dasharray="3 3"/>
+  </g>
+  <g fill="#64748b" font-size="10.5" text-anchor="middle" class="num">
+    <text x="712" y="336">0</text>
+    <text x="832" y="336">250</text>
+    <text x="952" y="336">500</text>
+    <text x="1072" y="336">750 jobs/s</text>
+  </g>
+
+  <!-- 1w baseline 87.8 -> 42.1 px -->
+  <text x="702" y="196" text-anchor="end" fill="#334155" font-size="11.5">1 worker · 0.14.1</text>
+  <rect x="712" y="182" width="42.1" height="22" rx="4" fill="#f59e0b"/>
+  <text x="762" y="197" fill="#92400e" font-size="11.5" font-weight="600" class="num">87.8 jobs/s (p50 11.3 ms · 537 µs/m)</text>
+
+  <!-- 1w after 190.1 -> 91.2 px -->
+  <text x="702" y="226" text-anchor="end" fill="#0f172a" font-size="11.5" font-weight="700">1 worker · PR #218</text>
+  <rect x="712" y="212" width="91.2" height="22" rx="4" fill="#0f766e"/>
+  <text x="811" y="227" fill="#0f766e" font-size="11.5" font-weight="700" class="num">190.1 jobs/s (2.17× · 130 µs/m CPU)</text>
+
+  <!-- 8w baseline 188.3 -> 90.4 px -->
+  <text x="702" y="266" text-anchor="end" fill="#334155" font-size="11.5">8 workers · 0.14.1</text>
+  <rect x="712" y="252" width="90.4" height="22" rx="4" fill="#f59e0b"/>
+  <text x="810" y="267" fill="#92400e" font-size="11.5" font-weight="600" class="num">188.3 jobs/s (p50 38.5 ms)</text>
+
+  <!-- 8w after 720.1 -> 345.6 px -->
+  <text x="702" y="298" text-anchor="end" fill="#0f172a" font-size="11.5" font-weight="700">8 workers · PR #218</text>
+  <rect x="712" y="284" width="345.6" height="24" rx="4" fill="#0f766e"/>
+  <text x="1048" y="300" text-anchor="end" fill="#ffffff" font-size="11.5" font-weight="700" class="num">720.1 jobs/s · 3.82× (p50 10.5 ms)</text>
+
+  <!-- Divider + Bottom sub-chart: 9-chunk x 50-item wall time -->
+  <line x1="584" y1="354" x2="1068" y2="354" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="584" y="376" fill="#0f172a" font-size="13.5" font-weight="700">9-Chunk × 50-Item Inline Bulk (Wall Time, ms — lower is better)</text>
+
+  <!-- Scale 0..200 ms; x=712..1072 => 360px => 1.8 px/ms -->
+  <text x="702" y="406" text-anchor="end" fill="#334155" font-size="11.5">0.14.1 baseline</text>
+  <rect x="712" y="392" width="328.1" height="22" rx="4" fill="#f59e0b"/>
+  <text x="1032" y="407" text-anchor="end" fill="#ffffff" font-size="11.5" font-weight="700" class="num">182.3 ms (99 SQL · 171 RTTs)</text>
+
+  <text x="702" y="438" text-anchor="end" fill="#0f172a" font-size="11.5" font-weight="700">PR #218 ordinary</text>
+  <rect x="712" y="424" width="98.5" height="22" rx="4" fill="#14b8a6"/>
+  <text x="818" y="439" fill="#0f766e" font-size="11.5" font-weight="700" class="num">54.7 ms · 3.33× (46 SQL · 64 RTTs)</text>
+
+  <text x="702" y="470" text-anchor="end" fill="#0f172a" font-size="11.5" font-weight="700">Set-based (batch=4)</text>
+  <rect x="712" y="456" width="78.7" height="22" rx="4" fill="#0f766e"/>
+  <text x="798" y="471" fill="#0f766e" font-size="11.5" font-weight="700" class="num">43.7 ms · 4.17× (36 SQL · 3 TX)</text>
+
+  <g fill="#64748b" font-size="10.5" text-anchor="middle" class="num">
+    <text x="712" y="498">0 ms</text>
+    <text x="802" y="498">50</text>
+    <text x="892" y="498">100</text>
+    <text x="982" y="498">150</text>
+    <text x="1072" y="498">200 ms</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="32" y="556" fill="#64748b" font-size="11">Sources: gigaverse-app/due PR #216 (measure_execution.py), PR #218 (PostgreSQL 15.19, Python 3.14.7, Django 6.0.9, median of 3 runs; 9-chunk avg of 5 rounds). Excludes network/provider latency.</text>
+</svg>

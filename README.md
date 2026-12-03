@@ -1178,6 +1178,7 @@ Retired means a side was removed, or (functions only) the judge now finds the pa
 | Prove your application's obligations | [Conformance walkthrough](package/docs/conformance.md), [checked immutable inputs](package/docs/conformance.md#prove-an-immutable-input-declaration), [executable document adopter](integration_tests/conformance/document_examples.py) |
 | Find an interface or understand scope | [Conformance API, field reference and module boundaries](package/docs/conformance-api.md), [provider-seam factories](package/docs/conformance-api.md#derive-routine-bindings-from-one-provider-seam) |
 | Understand a passing result | [Verification scope](package/docs/verification.md), [architecture and limits](package/docs/architecture.md) |
+| Understand how Due stays fast without losing safety | [Performance engineering and benchmarks](docs/performance-engineering.md) |
 | Operate and recover work | [Operations](package/docs/operations.md), [failed-tick evidence](package/docs/operations.md#failed-infrequent-recovery) |
 | Edit the library inside an adopter checkout | [Package ownership and subtree development](package/docs/development.md) |
 | Migrate the backend harness | [Backend adoption and ownership](package/docs/backend-adoption.md) |
