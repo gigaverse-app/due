@@ -40,7 +40,7 @@ jobs:
           uv run --no-project --python 3.14
           --with "$(python scripts/ci/selector_requirement.py)"
           python -m unittest discover -s ci_tests -v
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
         with:
           node-version: '22'
