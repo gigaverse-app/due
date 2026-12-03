@@ -18,6 +18,7 @@ from django.db import connection, connections, models, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import Count, F, Min, Q, QuerySet
 from django.db.models.functions import Now
+from django.db.models.query import RawQuerySet
 from django.db.models.sql.compiler import SQLCompiler
 
 from due.django.declarations.eligibility import ExecutionEligibility
@@ -215,6 +216,15 @@ class WorkClaim[ClaimedWorkT: DurableWork]:
         return row
 
 
+class _LockedRowQuery(RawQuerySet):
+    """The SELECT and RETURNING lists contain all concrete fields in model order."""
+
+    def resolve_model_init_order(self) -> tuple[list[str], list[int], list[tuple[str, int]]]:
+        assert self.model is not None
+        fields = self.model._meta.concrete_fields
+        return [field.attname for field in fields], list(range(len(fields))), []
+
+
 def locked_row[RowT: models.Model](
     manager: models.Manager[RowT], lookup: Mapping[str, object], *, subject: str, renew_for: timedelta | None = None
 ) -> RowT | None:
@@ -238,7 +248,8 @@ def locked_row[RowT: models.Model](
         return quote(cast(str, field.column))
 
     # A newer deployment may have columns this worker must not hydrate as annotations.
-    columns = ", ".join(column_name(field) for field in model._meta.concrete_fields)
+    field_columns = [cast(str, field.column) for field in model._meta.concrete_fields]
+    columns = ", ".join(map(quote, field_columns))
     predicates = []
     for name in lookup:
         column = model._meta.pk if name == "pk" else model._meta.get_field(name)
@@ -257,8 +268,11 @@ def locked_row[RowT: models.Model](
         updated = column_name(model._meta.get_field("updated_at"))
         sql = f"UPDATE {table} SET {expiry} = {clock} + %s, {updated} = {clock} WHERE {predicate} RETURNING {columns}"
         params = [*clock_params, renew_for, *clock_params, *params]
-    rows = list(manager.raw(sql, params, using=alias))
-    return rows[0] if rows else None
+    query = _LockedRowQuery(sql, model=model, params=tuple(params), using=alias)
+    # This projection already has the exact column order. Supplying it avoids
+    # constructing a psycopg Column description for each field on every read.
+    query.columns = field_columns
+    return next(iter(query), None)
 
 
 class WorkOwnershipLost(RuntimeError):
