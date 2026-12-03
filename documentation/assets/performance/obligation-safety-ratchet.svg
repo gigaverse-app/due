@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="510" viewBox="0 0 1120 510" role="img" aria-labelledby="title desc">
+  <title id="title">The Safety and Cost Ratchet: AI Performance Tuning Backed by pytest-obligation</title>
+  <desc id="desc">Four-stage closed-loop engineering diagram showing how AI-assisted SQL and Python optimization stays safe and non-regressing through pytest-obligation behavioral and crash-history proofs (1,132 contract checks across 17 applications), strict two-way statement-cost baselines (obligation_cost_baseline.yaml), and empirical benchmark gates including reverting PR #163 in PR #167 when latency did not improve.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", DejaVu Sans, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+  </style>
+  <defs>
+    <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1L9 5L0 9z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1L9 5L0 9z" fill="#b45309"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="510" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#0f766e" font-size="12" font-weight="700" letter-spacing="1">METHODOLOGY · WHY AGGRESSIVE TUNING DIDN'T BREAK CORRECTNESS</text>
+  <text x="32" y="66" fill="#0f172a" font-size="22" font-weight="700">The Two-Way Ratchet: AI Optimization Guarded by pytest-obligation</text>
+  <text x="32" y="88" fill="#475569" font-size="13">AI agents propose deep SQL &amp; runtime rewrites; executable contracts enforce every safety invariant and lock in every saved round trip.</text>
+
+  <!-- 4 Cards in a Loop -->
+  <!-- Step 1: AI Profiling & Synthesis -->
+  <rect x="32" y="114" width="242" height="232" rx="12" fill="#ffffff" stroke="#0284c7" stroke-width="2"/>
+  <rect x="48" y="128" width="26" height="26" rx="13" fill="#0284c7"/>
+  <text x="61" y="146" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="700">1</text>
+  <text x="84" y="146" fill="#0f172a" font-size="14" font-weight="700">AI Tuning &amp; Synthesis</text>
+  <text x="48" y="176" fill="#334155" font-size="11.5">• Inspects SQL shapes, WAL bytes,</text>
+  <text x="58" y="192" fill="#334155" font-size="11.5">row locks &amp; Python CPU traces</text>
+  <text x="48" y="214" fill="#334155" font-size="11.5">• Drafts static CTEs, clock folding,</text>
+  <text x="58" y="230" fill="#334155" font-size="11.5">fast hydration &amp; scalar clones</text>
+  <text x="48" y="252" fill="#334155" font-size="11.5">• Grinds through 25+ focused PRs</text>
+  <text x="58" y="268" fill="#334155" font-size="11.5">across Due + backend adopters</text>
+  <rect x="48" y="286" width="210" height="44" rx="7" fill="#e0f2fe"/>
+  <text x="58" y="304" fill="#075985" font-size="11" font-weight="700">Superpower:</text>
+  <text x="58" y="320" fill="#0369a1" font-size="10.8">Tireless cross-layer SQL + ORM surgery</text>
+
+  <line x1="274" y1="230" x2="296" y2="230" stroke="#0f766e" stroke-width="2" marker-end="url(#arr2)"/>
+
+  <!-- Step 2: Behavioral & Crash Proofs -->
+  <rect x="302" y="114" width="246" height="232" rx="12" fill="#ffffff" stroke="#0f766e" stroke-width="2"/>
+  <rect x="318" y="128" width="26" height="26" rx="13" fill="#0f766e"/>
+  <text x="331" y="146" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="700">2</text>
+  <text x="354" y="146" fill="#0f172a" font-size="14" font-weight="700">Safety Oracle (Obligations)</text>
+  <text x="318" y="176" fill="#334155" font-size="11.5">• <tspan font-weight="700">1,132 contract checks</tspan> across</text>
+  <text x="328" y="192" fill="#334155" font-size="11.5">17 applications on real Postgres</text>
+  <text x="318" y="214" fill="#334155" font-size="11.5">• Real child-process death inside</text>
+  <text x="328" y="230" fill="#334155" font-size="11.5"><tspan class="mono" font-size="10.5">progress_updates</tspan> &amp; lock waits</text>
+  <text x="318" y="252" fill="#334155" font-size="11.5">• Hypothesis shrinking + <tspan class="mono" font-size="10.5">BEFORE</tspan></text>
+  <text x="328" y="268" fill="#334155" font-size="11.5"><tspan class="mono" font-size="10.5">UPDATE</tspan> trigger &amp; fence tests</text>
+  <rect x="318" y="286" width="214" height="44" rx="7" fill="#ccfbf1"/>
+  <text x="328" y="304" fill="#134e4a" font-size="11" font-weight="700">Real catch (PR #222):</text>
+  <text x="328" y="320" fill="#115e59" font-size="10.8">15/15 subtle review bugs pinned in CI</text>
+
+  <line x1="548" y1="230" x2="570" y2="230" stroke="#0f766e" stroke-width="2" marker-end="url(#arr2)"/>
+
+  <!-- Step 3: Two-Way Cost Ratchet -->
+  <rect x="576" y="114" width="246" height="232" rx="12" fill="#ffffff" stroke="#0f766e" stroke-width="2"/>
+  <rect x="592" y="128" width="26" height="26" rx="13" fill="#0f766e"/>
+  <text x="605" y="146" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="700">3</text>
+  <text x="628" y="146" fill="#0f172a" font-size="14" font-weight="700">Statement-Cost Ratchet</text>
+  <text x="592" y="176" fill="#334155" font-size="11.5">• Pins exact SQL shapes for</text>
+  <text x="602" y="192" fill="#334155" font-size="11.5"><tspan class="mono" font-size="10.5">idle tick</tspan>, <tspan class="mono" font-size="10.5">per owed row</tspan>, <tspan class="mono" font-size="10.5">delivery</tspan></text>
+  <text x="592" y="214" fill="#334155" font-size="11.5">• <tspan fill="#b91c1c" font-weight="700">Fails on +1 SQL</tspan> (regression)</text>
+  <text x="592" y="234" fill="#334155" font-size="11.5">• <tspan fill="#0f766e" font-weight="700">Fails on −1 SQL</tspan> until recorded</text>
+  <text x="602" y="250" fill="#334155" font-size="11.5">(savings can never silently slip)</text>
+  <rect x="592" y="286" width="214" height="44" rx="7" fill="#ccfbf1"/>
+  <text x="602" y="304" fill="#134e4a" font-size="11" font-weight="700">Downstream dividend:</text>
+  <text x="602" y="320" fill="#115e59" font-size="10.8">80 backend contracts improved on 0.14.3</text>
+
+  <line x1="822" y1="230" x2="844" y2="230" stroke="#0f766e" stroke-width="2" marker-end="url(#arr2)"/>
+
+  <!-- Step 4: Empirical Latency Gate -->
+  <rect x="850" y="114" width="238" height="232" rx="12" fill="#ffffff" stroke="#d97706" stroke-width="2"/>
+  <rect x="866" y="128" width="26" height="26" rx="13" fill="#d97706"/>
+  <text x="879" y="146" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="700">4</text>
+  <text x="902" y="146" fill="#0f172a" font-size="14" font-weight="700">Empirical Reality Gate</text>
+  <text x="866" y="176" fill="#334155" font-size="11.5">• ABBA interleaved benchmarks</text>
+  <text x="876" y="192" fill="#334155" font-size="11.5">against real workloads</text>
+  <text x="866" y="214" fill="#334155" font-size="11.5">• Measures wall time, p50/p95,</text>
+  <text x="876" y="230" fill="#334155" font-size="11.5">CPU µs/member, commits &amp; WAL</text>
+  <text x="866" y="252" fill="#334155" font-size="11.5">• Fewer SQL statements alone</text>
+  <text x="876" y="268" fill="#334155" font-size="11.5">is NOT enough to keep complexity</text>
+  <rect x="866" y="286" width="206" height="44" rx="7" fill="#fef3c7"/>
+  <text x="876" y="304" fill="#92400e" font-size="11" font-weight="700">Honesty proof (PR #167):</text>
+  <text x="876" y="320" fill="#b45309" font-size="10.8">Reverted #163 when wall time was flat</text>
+
+  <!-- Bottom Ratchet Flow Bar -->
+  <rect x="32" y="370" width="1056" height="100" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="52" y="396" fill="#0f172a" font-size="13.5" font-weight="700">Tracked Ratchet Trajectory in package/obligation_cost_baseline.yaml (composed_inline_chunk_self_test: one delivery)</text>
+
+  <g transform="translate(52, 412)">
+    <rect x="0" y="0" width="222" height="42" rx="7" fill="#fef3c7" stroke="#f59e0b"/>
+    <text x="111" y="17" text-anchor="middle" fill="#92400e" font-size="11.5" font-weight="700">PR #183 (0.14.0 baseline)</text>
+    <text x="111" y="33" text-anchor="middle" fill="#78350f" font-size="11">4 TX · 4 locks · 2 clocks · 20 SQL</text>
+    <line x1="222" y1="21" x2="252" y2="21" stroke="#0f766e" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <rect x="258" y="0" width="222" height="42" rx="7" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="369" y="17" text-anchor="middle" fill="#075985" font-size="11.5" font-weight="700">PR #218 (Single-Stmt SQL)</text>
+    <text x="369" y="33" text-anchor="middle" fill="#0369a1" font-size="11">2 TX · 1 lock · 0 clocks · 10 SQL</text>
+    <line x1="480" y1="21" x2="510" y2="21" stroke="#0f766e" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <rect x="516" y="0" width="232" height="42" rx="7" fill="#ccfbf1" stroke="#0f766e"/>
+    <text x="632" y="17" text-anchor="middle" fill="#134e4a" font-size="11.5" font-weight="700">PR #221 (Phase A + B Fusion)</text>
+    <text x="632" y="33" text-anchor="middle" fill="#115e59" font-size="11">2 TX · 1 lock · 0 clocks · 9 SQL*</text>
+    <line x1="748" y1="21" x2="778" y2="21" stroke="#0f766e" stroke-width="2" marker-end="url(#arr2)"/>
+
+    <rect x="784" y="0" width="232" height="42" rx="7" fill="#0f766e"/>
+    <text x="900" y="17" text-anchor="middle" fill="#ffffff" font-size="11.5" font-weight="700">PR #223 (0.14.3 Fused Bulk)</text>
+    <text x="900" y="33" text-anchor="middle" fill="#ccfbf1" font-size="11">2 commits · 3 SQL total (fused path)</text>
+  </g>
+
+  <text x="32" y="492" fill="#64748b" font-size="10.8">*Cost contract totals count BEGIN/COMMIT lines for the custom-projection fixture; fused inline Phase A+B executes 2 statements in 1 TX + 1 autocommit CTE (2 server commits, 3 SQL total).</text>
+</svg>

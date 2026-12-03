@@ -73,6 +73,7 @@ extra:
   - docs/acme-printworks-tutorial.md
   - docs/alternatives.md
   - docs/ci-toolkit.md
+  - docs/performance-engineering.md
   - docs/recovery-walkthrough.md
   - docs/why-due.md
   - package/docs/architecture.md
@@ -128,6 +129,7 @@ nav:
   - Architecture: package/docs/architecture.md
   - Capabilities: package/docs/capabilities.md
   - Completion leases: package/docs/completion-leases.md
+  - Performance engineering: docs/performance-engineering.md
 - API and integration:
   - Django Tasks reference: package/docs/django-tasks.md
   - Native integration: package/docs/integration.md

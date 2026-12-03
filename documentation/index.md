@@ -75,8 +75,10 @@ tests make recovery promises executable from the first native capability.
 
 Due does not provide exactly-once external execution or replace a workflow
 engine's history. A stale worker can still reach an external provider; fencing
-protects local settlement. Read [guarantees and limits](../package/docs/architecture.md)
-and [when to keep your existing tool](../docs/why-due.md) before migrating.
+protects local settlement. Read [guarantees and limits](../package/docs/architecture.md),
+[when to keep your existing tool](../docs/why-due.md), and
+[how Due stays fast without giving up recovery guarantees](../docs/performance-engineering.md)
+before migrating.
 
 ## Already using a task queue?
 
