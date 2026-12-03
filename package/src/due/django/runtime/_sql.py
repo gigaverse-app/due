@@ -196,7 +196,7 @@ def claim_work_sql(model: type[models.Model], alias: str, has_expected_revision:
         f"AND {c['state']} IN ('{DurableWorkState.READY.value}', '{DurableWorkState.RETRYABLE.value}') "
         f"AND {c['available_at']} <= {avail_expr}"
         f"{rev_pred} "
-        f"RETURNING {meta.columns_sql}"
+        f"RETURNING {meta.columns_sql}, xmin::text"
     )
 
 
@@ -221,7 +221,7 @@ def claim_work_eligible_sql(model: type[models.Model], alias: str, candidate_sql
         f"{c['updated_at']} = {updated_expr} "
         f"FROM candidate "
         f"WHERE {t}.{meta.pk_column} = candidate.pk "
-        f"RETURNING {meta.qualified_columns_sql}"
+        f"RETURNING {meta.qualified_columns_sql}, {t}.xmin::text"
     )
 
 
@@ -241,7 +241,7 @@ def accept_delivery_sql(model: type[models.Model], alias: str, has_expected_revi
         f"AND {c['state']} = '{DurableWorkState.QUEUED.value}' "
         f"AND {c['fencing_token']} = %s"
         f"{rev_pred} "
-        f"RETURNING {meta.columns_sql}"
+        f"RETURNING {meta.columns_sql}, xmin::text"
     )
 
 
@@ -259,7 +259,7 @@ def accept_delivery_eligible_sql(model: type[models.Model], alias: str, candidat
         f"{c['updated_at']} = {updated_expr} "
         f"FROM candidate "
         f"WHERE {t}.{meta.pk_column} = candidate.pk "
-        f"RETURNING {meta.qualified_columns_sql}"
+        f"RETURNING {meta.qualified_columns_sql}, {t}.xmin::text"
     )
 
 
@@ -538,22 +538,43 @@ def save_single_completion(
     return True
 
 
+def _is_json_field(field: models.Field[Any, Any]) -> bool:
+    return isinstance(field, models.JSONField)
+
+
 @cache
 def fused_inline_bulk_complete_sql(
     model: type[models.Model],
     alias: str,
     attempt_table: str,
     key_column: str,
+    check_fields: tuple[str, ...] = (),
+    update_fields: tuple[str, ...] = (),
+    *,
+    use_xmin: bool = False,
+    progress_from_receipt: bool = False,
+    complete: bool = True,
 ) -> str:
     """Single-statement CTE: lock work and attempt, settle work, then record APPLIED inline receipt.
 
     Acquires locks in Due's standard ``work -> attempt`` order to remain deadlock-free with
     recovery and concurrent late-receipt writers. ``settled`` executes before ``recorded`` so
     ``receipt_pending`` and ``repair_pending`` are cleared ONLY when PostgreSQL actually updated
-    and returned the work row (preserving repairable evidence if the fence was lost or a
-    ``BEFORE UPDATE`` trigger suppressed the work write by returning ``NULL``). If a concurrent
-    writer already mutated the attempt receipt, ``locked_attempt`` is empty so neither ``settled``
-    nor ``recorded`` touches any row and the caller falls back to the locked merge path.
+    and returned the work row (preserving repairable evidence if the fence was lost, a checked
+    projection input changed concurrently, or a ``BEFORE UPDATE`` trigger suppressed the work
+    write by returning ``NULL``). If a concurrent writer already mutated the attempt receipt,
+    ``locked_attempt`` is empty so neither ``settled`` nor ``recorded`` touches any row and the
+    caller falls back to the locked merge path.
+
+    When ``complete`` is True, ``settled`` transitions the work row to ``SUCCEEDED``. When
+    ``complete`` is False (a definite partial round with remaining retryable members),
+    ``settled`` keeps ``state = 'claimed'`` and persists only ``updated_at``, ``bulk_progress``,
+    and any ``update_fields``.
+
+    When ``use_xmin`` is True, ``locked_work`` checks the PostgreSQL tuple ``xmin`` captured at
+    claim time instead of resending full JSONB columns for equality comparison. When
+    ``progress_from_receipt`` is True, the new receipt JSONB is parsed once in a ``payload`` CTE
+    and ``settled`` projects ``bulk_progress`` directly from ``new_receipt -> 'result'``.
     """
     meta = model_sql_meta(model, alias)
     db = connections[alias]
@@ -561,14 +582,49 @@ def fused_inline_bulk_complete_sql(
     c = meta.quoted_columns_by_name
     ea_table = quote(attempt_table)
     ea_key = quote(key_column)
+
+    payload_cte = "payload AS MATERIALIZED (SELECT %s::jsonb AS new_receipt), " if progress_from_receipt else ""
+    if use_xmin:
+        work_version_checks = "AND xmin = %s::xid "
+    else:
+        extra_checks = "".join(
+            f"AND {c[name]} IS NOT DISTINCT FROM %s{'::jsonb' if _is_json_field(meta.fields_by_name[name]) else ''} "
+            for name in check_fields
+        )
+        work_version_checks = f"AND {c['bulk_progress']} = %s::jsonb {extra_checks}"
+    extra_sets = "".join(
+        f", {c[name]} = %s{'::jsonb' if _is_json_field(meta.fields_by_name[name]) else ''}" for name in update_fields
+    )
+    progress_expr = "(SELECT new_receipt -> 'result' FROM payload)" if progress_from_receipt else "%s::jsonb"
+    receipt_expr = "(SELECT new_receipt FROM payload)" if progress_from_receipt else "%s::jsonb"
+    if complete:
+        settled_set = (
+            f"{c['state']} = '{DurableWorkState.SUCCEEDED.value}', "
+            f"{c['applied_revision']} = %s, "
+            f"{c['lease_expires_at']} = NULL, "
+            f"{c['completed_at']} = STATEMENT_TIMESTAMP(), "
+            f"{c['last_error_code']} = '', "
+            f"{c['updated_at']} = STATEMENT_TIMESTAMP(), "
+            f"{c['bulk_progress']} = {progress_expr}"
+            f"{extra_sets} "
+        )
+        settled_returning = f"RETURNING {c['completed_at']}, {c['updated_at']}"
+        select_settled = (
+            f"(SELECT {c['completed_at']} FROM settled LIMIT 1), (SELECT {c['updated_at']} FROM settled LIMIT 1), "
+        )
+    else:
+        settled_set = f"{c['updated_at']} = STATEMENT_TIMESTAMP(), {c['bulk_progress']} = {progress_expr}{extra_sets} "
+        settled_returning = f"RETURNING {c['updated_at']}, xmin::text AS new_xmin"
+        select_settled = f"NULL, (SELECT {c['updated_at']} FROM settled LIMIT 1), "
     return (
-        f"WITH locked_work AS MATERIALIZED ("
+        f"WITH {payload_cte}"
+        f"locked_work AS MATERIALIZED ("
         f"SELECT {meta.pk_column} FROM {meta.table} "
         f"WHERE {meta.pk_column} = %s "
         f"AND {c['state']} = '{DurableWorkState.CLAIMED.value}' "
         f"AND {c['fencing_token']} = %s "
         f"AND {c['desired_revision']} = %s "
-        f"AND {c['bulk_progress']} = %s::jsonb "
+        f"{work_version_checks}"
         f"FOR UPDATE), "
         f"locked_attempt AS MATERIALIZED ("
         f'SELECT "id" FROM {ea_table} '
@@ -579,19 +635,13 @@ def fused_inline_bulk_complete_sql(
         f"FOR UPDATE), "
         f"settled AS MATERIALIZED ("
         f"UPDATE {meta.table} SET "
-        f"{c['state']} = '{DurableWorkState.SUCCEEDED.value}', "
-        f"{c['applied_revision']} = %s, "
-        f"{c['lease_expires_at']} = NULL, "
-        f"{c['completed_at']} = STATEMENT_TIMESTAMP(), "
-        f"{c['last_error_code']} = '', "
-        f"{c['updated_at']} = STATEMENT_TIMESTAMP(), "
-        f"{c['bulk_progress']} = %s::jsonb "
+        f"{settled_set}"
         f"WHERE {meta.pk_column} IN (SELECT {meta.pk_column} FROM locked_work) "
         f"AND EXISTS (SELECT 1 FROM locked_attempt) "
-        f"RETURNING {c['completed_at']}, {c['updated_at']}), "
+        f"{settled_returning}), "
         f"recorded AS ("
         f"UPDATE {ea_table} SET "
-        f'"receipt" = %s::jsonb, '
+        f'"receipt" = {receipt_expr}, '
         f'"receipt_pending" = NOT EXISTS (SELECT 1 FROM settled), '
         f"\"outcome\" = '{EffectAttemptOutcome.APPLIED.value}', "
         f'"observed_at" = STATEMENT_TIMESTAMP(), '
@@ -600,9 +650,9 @@ def fused_inline_bulk_complete_sql(
         f'WHERE "id" IN (SELECT "id" FROM locked_attempt) '
         f'RETURNING "id") '
         f"SELECT "
-        f"(SELECT {c['completed_at']} FROM settled LIMIT 1), "
-        f"(SELECT {c['updated_at']} FROM settled LIMIT 1), "
-        f'(SELECT "id" FROM recorded LIMIT 1)'
+        f"{select_settled}"
+        f'(SELECT "id" FROM recorded LIMIT 1), '
+        f"{'NULL' if complete else '(SELECT new_xmin FROM settled LIMIT 1)'}"
     )
 
 
@@ -620,30 +670,80 @@ def execute_fused_inline_bulk_completion(
     work_identity: object,
     old_receipt_json: str,
     new_receipt_json: str,
-) -> tuple[object | None, object | None, object | None]:
-    """Execute the fused post-I/O CTE and return (completed_at, updated_at, recorded_id)."""
+    work_xmin: str | None = None,
+    progress_from_receipt: bool = False,
+    complete: bool = True,
+    check_fields: tuple[str, ...] = (),
+    extra_updates: dict[str, object] | None = None,
+) -> tuple[object | None, object | None, object | None, str | None]:
+    """Execute the fused post-I/O CTE and return (completed_at, updated_at, recorded_id, new_xmin)."""
     model = type(work)
     alias = write_db_alias(model)
     db = connections[alias]
     meta = model_sql_meta(model, alias)
-    sql = fused_inline_bulk_complete_sql(model, alias, attempt_table, key_column)
-    params: list[Any] = [
-        meta.pk_field.get_db_prep_save(work.pk, db),
-        claim_token,
-        desired_revision,
-        old_progress_json,
-        attempt_id,
-        work_model_label,
-        work_identity,
-        desired_revision,
-        claim_token,
-        old_receipt_json,
-        desired_revision,
-        new_progress_json,
-        new_receipt_json,
-    ]
+
+    use_xmin = work_xmin is not None
+    update_names = tuple(extra_updates.keys()) if extra_updates else ()
+    effective_checks = () if use_xmin else check_fields
+
+    check_params: list[Any] = []
+    if use_xmin:
+        check_params.append(work_xmin)
+    else:
+        check_params.append(old_progress_json)
+        for name in effective_checks:
+            col_field = meta.fields_by_name[name]
+            raw_val = getattr(work, col_field.attname)
+            check_params.append(col_field.get_db_prep_save(raw_val, db))
+
+    update_params: list[Any] = []
+    if extra_updates:
+        for name, value in extra_updates.items():
+            col_field = meta.fields_by_name[name]
+            if hasattr(value, "resolve_expression"):
+                if isinstance(value, models.Value):
+                    value = value.value
+                else:
+                    return None, None, None, None
+            update_params.append(col_field.get_db_prep_save(value, db))
+
+    sql = fused_inline_bulk_complete_sql(
+        model,
+        alias,
+        attempt_table,
+        key_column,
+        effective_checks,
+        update_names,
+        use_xmin=use_xmin,
+        progress_from_receipt=progress_from_receipt,
+        complete=complete,
+    )
+    params: list[Any] = []
+    if progress_from_receipt:
+        params.append(new_receipt_json)
+    params.extend(
+        [
+            meta.pk_field.get_db_prep_save(work.pk, db),
+            claim_token,
+            desired_revision,
+            *check_params,
+            attempt_id,
+            work_model_label,
+            work_identity,
+            desired_revision,
+            claim_token,
+            old_receipt_json,
+        ]
+    )
+    if complete:
+        params.append(desired_revision)
+    if not progress_from_receipt:
+        params.append(new_progress_json)
+    params.extend(update_params)
+    if not progress_from_receipt:
+        params.append(new_receipt_json)
     with db.cursor() as cursor:
         cursor.execute(sql, params)
         row = cursor.fetchone()
     assert row is not None
-    return row[0], row[1], row[2]
+    return row[0], row[1], row[2], row[3]
