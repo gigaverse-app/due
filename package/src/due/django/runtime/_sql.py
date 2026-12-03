@@ -89,18 +89,21 @@ def model_sql_meta(model: type[models.Model], alias: str) -> ModelSqlMeta:
     )
 
 
-def hydrate_row[RowT: models.Model](model: type[RowT], db: BaseDatabaseWrapper, row: tuple[Any, ...]) -> RowT:
+def hydrate_row[RowT: models.Model](
+    model: type[RowT], db: BaseDatabaseWrapper, row: tuple[Any, ...], alias: str | None = None
+) -> RowT:
     """Construct a model instance from a DB row, running Django field converters and from_db."""
-    meta = model_sql_meta(model, db.alias)
+    resolved_alias = alias if alias is not None else model.objects.db
+    meta = model_sql_meta(model, resolved_alias)
     if not meta.converters:
-        return model.from_db(db.alias, meta.attnames, row)
+        return model.from_db(resolved_alias, meta.attnames, row)
     values = list(row)
     for idx, col_expr, convs in meta.converters:
         value = values[idx]
         for converter in convs:
             value = converter(value, col_expr, db)
         values[idx] = value
-    return model.from_db(db.alias, meta.attnames, values)
+    return model.from_db(resolved_alias, meta.attnames, values)
 
 
 @cache

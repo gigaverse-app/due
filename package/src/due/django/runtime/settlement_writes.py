@@ -58,7 +58,7 @@ def save_completions(rows: Sequence[tuple[DurableWork, Sequence[str]]]) -> None:
         groups.setdefault(tuple(dict.fromkeys(names)), []).append(row)
     for names, work in groups.items():
         model = type(work[0])
-        meta = model_sql_meta(model, connection.alias)
+        meta = model_sql_meta(model, model.objects.db)
         fields = [meta.fields_by_name[name] for name in names]
         pk = meta.pk_field
         all_fields = [pk, *fields]
