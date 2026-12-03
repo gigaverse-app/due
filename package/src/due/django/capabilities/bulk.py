@@ -20,7 +20,7 @@ from typing import Any, ClassVar, cast, final
 from uuid import UUID
 
 from django.contrib.postgres.fields import ArrayField
-from django.db import connection, models, transaction
+from django.db import DEFAULT_DB_ALIAS, connection, models, transaction
 from django.db.models import F, Func, OuterRef, Q, QuerySet, Subquery, Value
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -54,7 +54,7 @@ from due.django.evidence.attempts import (
 from due.django.evidence.effect_evidence import AppliedEffectEvidenceStore, StoredAppliedEffectEvidence
 from due.django.identities import WorkId
 from due.django.models import DurableWork, DurableWorkState, EffectAttempt, EffectAttemptOutcome, UniverseDurableWork
-from due.django.runtime._sql import inline_receipt_update_sql
+from due.django.runtime._sql import inline_receipt_update_sql, write_db_alias
 from due.django.runtime.coordination import (
     ContinueAfter,
     WorkClaim,
@@ -259,7 +259,7 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
             or attempt.receipt is None
             or attempt.outcome != EffectAttemptOutcome.UNKNOWN
             or not can_combine_saves(EffectAttempt)
-            or EffectAttempt.objects.db != connection.alias
+            or write_db_alias(EffectAttempt) != DEFAULT_DB_ALIAS
         ):
             return None
         use_now, observed_at = _resolve_statement_clock(database_now)
@@ -288,7 +288,7 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
         key_field = "work_id" if attempt.work_id is not None else "work_uuid"
         work_identity = attempt.work_id if key_field == "work_id" else attempt.work_uuid
         sql = inline_receipt_update_sql(
-            connection.alias,
+            DEFAULT_DB_ALIAS,
             EffectAttempt._meta.db_table,
             key_field,
             mark_applied=mark_applied,
@@ -556,7 +556,7 @@ class DurableBulkExternalOperation[
             # would interleave several rows' dependent locks in arrival order, so two
             # groups sharing dependents could deadlock.
             raise ValueError("bounded settlement cannot group work that wakes dependents")
-        if self.model.objects.db != connection.alias:
+        if self.model.objects.select_for_update().db != DEFAULT_DB_ALIAS:
             raise ValueError("bounded settlement requires the default database")
         if not isinstance(set_based, bool):
             raise TypeError("set_based must be a boolean")
@@ -599,8 +599,7 @@ class DurableBulkExternalOperation[
         self, claim: WorkClaim[WorkT], *, renew_for: timedelta | None = None
     ) -> tuple[EffectAttempt, Callable[[WorkT], AppliedEffectEvidence[BulkResult[ResultT]] | BulkResult[ResultT]]]:
         if (
-            renew_for is None
-            and self.receipt_model is None
+            self.receipt_model is None
             and inherits_unchanged(type(self), DurableExternalOperation, "finalize_started")
             and inherits_unchanged(
                 type(self),
@@ -614,6 +613,7 @@ class DurableBulkExternalOperation[
             receipt: JsonValue = {"members": list(members), "result": []}
             attempt = record_effect_attempt(
                 claim,
+                renew_for=renew_for,
                 before_commit=None,
                 initial_receipt=self._initial_effect_receipt,
                 _precomputed_receipt=receipt,

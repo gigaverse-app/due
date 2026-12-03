@@ -7,17 +7,24 @@ psycopg3 prepare and reuse server-side plans without re-parsing or re-planning.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cache
 from typing import Any, Literal, cast
+from uuid import UUID
 
-from django.db import connections, models
+from django.db import connections, models, router
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models.functions import Now
 
-from due.django.models import DurableWorkState, EffectAttemptOutcome
+from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutcome
 from due.django.runtime.counters import CLAIM_COUNTER_CEILING
 
 EvidenceMode = Literal["none", "scalar", "bulk"]
+
+
+def write_db_alias(model: type[models.Model]) -> str:
+    """Return Django's write-routed database alias without consulting db_for_read."""
+    return router.db_for_write(model)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,20 +97,53 @@ def model_sql_meta(model: type[models.Model], alias: str) -> ModelSqlMeta:
 
 
 def hydrate_row[RowT: models.Model](
-    model: type[RowT], db: BaseDatabaseWrapper, row: tuple[Any, ...], alias: str | None = None
+    model: type[RowT], db: BaseDatabaseWrapper, row: tuple[Any, ...], alias: str
 ) -> RowT:
     """Construct a model instance from a DB row, running Django field converters and from_db."""
-    resolved_alias = alias if alias is not None else model.objects.db
-    meta = model_sql_meta(model, resolved_alias)
+    meta = model_sql_meta(model, alias)
     if not meta.converters:
-        return model.from_db(resolved_alias, meta.attnames, row)
+        return model.from_db(alias, meta.attnames, row)
     values = list(row)
     for idx, col_expr, convs in meta.converters:
         value = values[idx]
         for converter in convs:
             value = converter(value, col_expr, db)
         values[idx] = value
-    return model.from_db(resolved_alias, meta.attnames, values)
+    return model.from_db(alias, meta.attnames, values)
+
+
+def hydrate_started_effect_attempt(
+    *,
+    attempt_id: UUID,
+    work_model: str,
+    key_field: str,
+    work_identity: object,
+    claim_token: UUID,
+    desired_revision: int,
+    receipt: Any,
+    started_at: datetime,
+    alias: str,
+) -> EffectAttempt:
+    """Hydrate an in-memory UNKNOWN EffectAttempt just inserted by static SQL."""
+    attempt = EffectAttempt(
+        id=attempt_id,
+        work_model=work_model,
+        work_id=work_identity if key_field == "work_id" else None,
+        work_uuid=work_identity if key_field == "work_uuid" else None,
+        claim_token=claim_token,
+        desired_revision=desired_revision,
+        outcome=EffectAttemptOutcome.UNKNOWN,
+        rejection=None,
+        receipt=receipt,
+        receipt_pending=False,
+        started_at=started_at,
+        observed_at=None,
+        repair_pending=True,
+        repair_settled_by="",
+    )
+    attempt._state.adding = False
+    attempt._state.db = alias
+    return attempt
 
 
 @cache
@@ -221,22 +261,40 @@ def renew_work_sql(model: type[models.Model], alias: str, use_now: bool) -> str:
     )
 
 
+def _possible_evidence_sql(evidence_mode: EvidenceMode, ea_table: str, ea_key: str, work_expr: str) -> str:
+    not_applied = EffectAttemptOutcome.NOT_APPLIED.value
+    applied = EffectAttemptOutcome.APPLIED.value
+    if evidence_mode == "none":
+        return "FALSE"
+    if evidence_mode == "scalar":
+        return (
+            f"EXISTS (SELECT 1 FROM {ea_table} ea "
+            f'WHERE ea."work_model" = %s AND ea.{ea_key} = {work_expr} '
+            f"AND ea.{ea_key} IS NOT NULL AND ea.\"outcome\" <> '{not_applied}')"
+        )
+    return (
+        f"EXISTS (SELECT 1 FROM {ea_table} ea "
+        f'WHERE ea."work_model" = %s AND ea.{ea_key} = {work_expr} '
+        f"AND ea.{ea_key} IS NOT NULL AND ea.\"outcome\" <> '{not_applied}' "
+        f'AND (ea."outcome" <> \'{applied}\' OR ea."repair_pending"))'
+    )
+
+
 @cache
 def record_attempt_cte_sql(
     model: type[models.Model],
     alias: str,
     attempt_table: str,
     key_column: str,
-    evidence_mode: EvidenceMode,
     check_progress: bool,
+    renew: bool = False,
 ) -> str:
-    """Single-statement CTE: lock work, sample post-lock clock_timestamp(), check evidence, insert attempt."""
+    """Single-statement CTE for work without existing-evidence checks (evidence_mode='none')."""
     meta = model_sql_meta(model, alias)
     db = connections[alias]
     quote = db.ops.quote_name
     c = meta.quoted_columns_by_name
     ea_table = quote(attempt_table)
-    ea_key = quote(key_column)
 
     locked_cols = f"{meta.pk_column}, {c['lease_expires_at']}"
     progress_expr = "TRUE"
@@ -246,36 +304,29 @@ def record_attempt_cte_sql(
         locked_cols = f"{locked_cols}, {progress_col}, {keys_col}"
         progress_expr = f"(locked.{progress_col} = %s::jsonb AND locked.{keys_col} = %s::jsonb)"
 
-    not_applied = EffectAttemptOutcome.NOT_APPLIED.value
-    applied = EffectAttemptOutcome.APPLIED.value
-    if evidence_mode == "none":
-        possible_expr = "FALSE"
-    elif evidence_mode == "scalar":
-        possible_expr = (
-            f"EXISTS (SELECT 1 FROM {ea_table} ea "
-            f'WHERE ea."work_model" = %s AND ea.{ea_key} = locked.{meta.pk_column} '
-            f"AND ea.{ea_key} IS NOT NULL AND ea.\"outcome\" <> '{not_applied}')"
+    if renew:
+        lock_cte = (
+            f"UPDATE {meta.table} SET "
+            f"{c['lease_expires_at']} = STATEMENT_TIMESTAMP() + %s::interval, "
+            f"{c['updated_at']} = STATEMENT_TIMESTAMP() "
+            f"WHERE {meta.pk_column} = %s AND {c['state']} = %s "
+            f"AND {c['fencing_token']} = %s AND {c['desired_revision']} = %s "
+            f"RETURNING {locked_cols}"
         )
     else:
-        possible_expr = (
-            f"EXISTS (SELECT 1 FROM {ea_table} ea "
-            f'WHERE ea."work_model" = %s AND ea.{ea_key} = locked.{meta.pk_column} '
-            f"AND ea.{ea_key} IS NOT NULL AND ea.\"outcome\" <> '{not_applied}' "
-            f'AND NOT (ea."outcome" = \'{applied}\' AND ea."repair_pending" = false))'
+        lock_cte = (
+            f"SELECT {locked_cols} FROM {meta.table} "
+            f"WHERE {meta.pk_column} = %s AND {c['state']} = %s "
+            f"AND {c['fencing_token']} = %s AND {c['desired_revision']} = %s "
+            f"FOR UPDATE"
         )
 
     unknown = EffectAttemptOutcome.UNKNOWN.value
     return (
-        f"WITH locked AS MATERIALIZED ("
-        f"SELECT {locked_cols} FROM {meta.table} "
-        f"WHERE {meta.pk_column} = %s AND {c['state']} = %s "
-        f"AND {c['fencing_token']} = %s AND {c['desired_revision']} = %s "
-        f"FOR UPDATE), "
+        f"WITH locked AS MATERIALIZED ({lock_cte}), "
         f"checked AS MATERIALIZED ("
-        f"SELECT locked.{meta.pk_column} AS work_key, "
-        f"(locked.{c['lease_expires_at']} IS NOT NULL AND locked.{c['lease_expires_at']} > clk.started_at) AS lease_ok, "
+        f"SELECT (locked.{c['lease_expires_at']} IS NOT NULL AND locked.{c['lease_expires_at']} > clk.started_at) AS lease_ok, "
         f"clk.started_at, "
-        f"{possible_expr} AS has_possible, "
         f"{progress_expr} AS progress_ok "
         f"FROM locked CROSS JOIN LATERAL (SELECT clock_timestamp() AS started_at) AS clk), "
         f"inserted AS ("
@@ -284,15 +335,72 @@ def record_attempt_cte_sql(
         f'"receipt_pending", "started_at", "observed_at", "repair_pending", "repair_settled_by") '
         f"SELECT %s, %s, %s, %s, %s, %s, '{unknown}', NULL, %s::jsonb, false, "
         f"checked.started_at, NULL, true, '' "
-        f"FROM checked WHERE checked.lease_ok AND NOT checked.has_possible AND checked.progress_ok "
+        f"FROM checked WHERE checked.lease_ok AND checked.progress_ok "
         f'RETURNING "id", "started_at") '
         f"SELECT "
         f"(SELECT COUNT(*) FROM checked), "
         f"(SELECT lease_ok FROM checked LIMIT 1), "
-        f"(SELECT has_possible FROM checked LIMIT 1), "
         f"(SELECT progress_ok FROM checked LIMIT 1), "
         f'(SELECT "id" FROM inserted LIMIT 1), '
         f'(SELECT "started_at" FROM inserted LIMIT 1)'
+    )
+
+
+@cache
+def lock_attempt_work_sql(model: type[models.Model], alias: str, check_progress: bool, renew: bool = False) -> str:
+    """Lock the fenced work row (optionally renewing its lease) and return lease_expires_at and progress match."""
+    meta = model_sql_meta(model, alias)
+    c = meta.quoted_columns_by_name
+    if check_progress:
+        return_cols = (
+            f"{c['lease_expires_at']}, "
+            f"({c['bulk_progress']} = %s::jsonb AND {c['bulk_keys']} = %s::jsonb) AS progress_ok"
+        )
+    else:
+        return_cols = f"{c['lease_expires_at']}, TRUE AS progress_ok"
+    if renew:
+        return (
+            f"UPDATE {meta.table} SET "
+            f"{c['lease_expires_at']} = STATEMENT_TIMESTAMP() + %s::interval, "
+            f"{c['updated_at']} = STATEMENT_TIMESTAMP() "
+            f"WHERE {meta.pk_column} = %s AND {c['state']} = %s "
+            f"AND {c['fencing_token']} = %s AND {c['desired_revision']} = %s "
+            f"RETURNING {return_cols}"
+        )
+    return (
+        f"SELECT {return_cols} FROM {meta.table} "
+        f"WHERE {meta.pk_column} = %s AND {c['state']} = %s "
+        f"AND {c['fencing_token']} = %s AND {c['desired_revision']} = %s "
+        f"FOR UPDATE"
+    )
+
+
+@cache
+def insert_checked_attempt_sql(
+    alias: str,
+    attempt_table: str,
+    key_column: str,
+    evidence_mode: EvidenceMode,
+) -> str:
+    """Post-lock fresh-snapshot check for blocking evidence and insert of UNKNOWN EffectAttempt."""
+    quote = connections[alias].ops.quote_name
+    ea_table = quote(attempt_table)
+    ea_key = quote(key_column)
+    possible_expr = _possible_evidence_sql(evidence_mode, ea_table, ea_key, "%s")
+    unknown = EffectAttemptOutcome.UNKNOWN.value
+    return (
+        f"WITH checked AS MATERIALIZED ("
+        f"SELECT clock_timestamp() AS started_at, {possible_expr} AS has_possible"
+        f"), inserted AS ("
+        f'INSERT INTO {ea_table} ("id", "work_model", "work_id", "work_uuid", '
+        f'"claim_token", "desired_revision", "outcome", "rejection", "receipt", '
+        f'"receipt_pending", "started_at", "observed_at", "repair_pending", "repair_settled_by") '
+        f"SELECT %s, %s, %s, %s, %s, %s, '{unknown}', NULL, %s::jsonb, false, "
+        f"checked.started_at, NULL, true, '' "
+        f"FROM checked WHERE %s > checked.started_at AND NOT checked.has_possible "
+        f'RETURNING "id", "started_at") '
+        f'SELECT checked.has_possible, (SELECT "id" FROM inserted LIMIT 1), (SELECT "started_at" FROM inserted LIMIT 1) '
+        f"FROM checked"
     )
 
 
@@ -371,7 +479,7 @@ def save_single_completion(
 ) -> bool:
     """Fast static-SQL save for one already-locked completion row; returns False if non-Now expressions exist."""
     model = type(row)
-    alias = model.objects.db
+    alias = write_db_alias(model)
     db = connections[alias]
     meta = model_sql_meta(model, alias)
     deduped = tuple(dict.fromkeys(field_names))

@@ -17,7 +17,7 @@ from django.db.models.functions import Now
 from django.db.models.signals import post_save, pre_save
 
 from due.django.models import DurableWork, EffectAttempt
-from due.django.runtime._sql import model_sql_meta
+from due.django.runtime._sql import model_sql_meta, write_db_alias
 
 _SAVE = models.Model.save
 _SAVE_BASE = models.Model.save_base
@@ -58,7 +58,7 @@ def save_completions(rows: Sequence[tuple[DurableWork, Sequence[str]]]) -> None:
         groups.setdefault(tuple(dict.fromkeys(names)), []).append(row)
     for names, work in groups.items():
         model = type(work[0])
-        meta = model_sql_meta(model, model.objects.db)
+        meta = model_sql_meta(model, write_db_alias(model))
         fields = [meta.fields_by_name[name] for name in names]
         pk = meta.pk_field
         all_fields = [pk, *fields]

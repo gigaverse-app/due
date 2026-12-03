@@ -28,7 +28,7 @@ costs:
     select clock_timestamp(), exists (…): 1
     update due_effectattempt: 2
     update tests_batchreceipt: 2
-    update tests_batchwork: 3
+    update tests_batchwork: 4
     update tests_primitiveowner: 1
 - contract: 'batch_self_test: per owed row'
   statements:
@@ -47,12 +47,12 @@ costs:
     insert due_effectattempt: 1
     insert tests_batchreceipt: 1
     lock due_effectattempt: 2
-    lock tests_chunk: 2
+    lock tests_chunk: 1
     read tests_batchreceipt: 2
     select clock_timestamp(), exists (…): 1
     update due_effectattempt: 2
     update tests_batchreceipt: 2
-    update tests_chunk: 3
+    update tests_chunk: 4
 - contract: 'chunk_self_test: per owed row'
   statements:
     update tests_chunk: 1
@@ -70,12 +70,12 @@ costs:
     insert due_effectattempt: 1
     insert tests_batchreceipt: 1
     lock due_effectattempt: 1
-    lock tests_composedchunk: 2
+    lock tests_composedchunk: 1
     read tests_batchreceipt: 1
     select clock_timestamp(), exists (…): 1
     update due_effectattempt: 2
     update tests_batchreceipt: 2
-    update tests_composedchunk: 2
+    update tests_composedchunk: 3
 - contract: 'composed_chunk_self_test: per owed row'
   statements:
     update tests_composedchunk: 1
@@ -88,12 +88,12 @@ costs:
     select clock_timestamp(): 3
 - contract: 'composed_inline_chunk_self_test: one delivery'
   statements:
-    begin: 1
-    commit: 1
+    begin: 2
+    commit: 2
     insert due_effectattempt: 1
     lock tests_composedinlinechunk: 1
     update due_effectattempt: 1
-    update tests_composedinlinechunk: 2
+    update tests_composedinlinechunk: 3
 - contract: 'composed_inline_chunk_self_test: per owed row'
   statements:
     update tests_composedinlinechunk: 1
@@ -106,13 +106,13 @@ costs:
     select clock_timestamp(): 3
 - contract: 'inline_chunk_self_test: one delivery'
   statements:
-    begin: 1
-    commit: 1
+    begin: 2
+    commit: 2
     insert due_effectattempt: 1
     lock due_effectattempt: 1
     lock tests_inlinechunk: 1
     update due_effectattempt: 2
-    update tests_inlinechunk: 3
+    update tests_inlinechunk: 4
 - contract: 'inline_chunk_self_test: per owed row'
   statements:
     update tests_inlinechunk: 1
@@ -144,19 +144,19 @@ costs:
     select clock_timestamp(): 3
 - contract: 'uuid_work_test: one delivery'
   statements:
-    begin: 2
-    commit: 2
+    begin: 3
+    commit: 3
     insert due_effectattempt: 1
     insert tests_receipt: 1
     lock due_effectattempt: 1
     lock tests_primitiveowner: 1
-    lock tests_uuidwork: 1
+    lock tests_uuidwork: 2
     read tests_receipt: 2
     release savepoint: 1
     savepoint: 1
     update due_effectattempt: 2
     update tests_primitiveowner: 1
-    update tests_uuidwork: 2
+    update tests_uuidwork: 3
 - contract: 'uuid_work_test: per owed row'
   statements:
     update tests_uuidwork: 1

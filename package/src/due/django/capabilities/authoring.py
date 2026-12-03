@@ -1319,7 +1319,7 @@ class ReplaySafeEffect[OwnerT: models.Model, WorkT: UniverseDurableWork, ResultT
         """Perform replay-safe I/O; return a result or the next observation delay."""
 
     def apply(self, work: WorkT, context: WorkExecutionContext[WorkT]) -> ResultT | ContinueAfter:
-        with context._fresh_external_call():
+        with context.external_call():
             return effect_result(self.perform_effect(work))
 
 

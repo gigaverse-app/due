@@ -22,7 +22,7 @@ costs:
     lock numbers_calculation: 1
     lock numbers_calculationwork: 1
     update numbers_calculation: 1
-    update numbers_calculationwork: 2
+    update numbers_calculationwork: 3
 - contract: 'calculate_number: per owed row'
   statements:
     update numbers_calculationwork: 1
@@ -61,7 +61,7 @@ costs:
     lock books_publishbookwork: 1
     release savepoint: 1
     savepoint: 1
-    update books_indexbookwork: 2
+    update books_indexbookwork: 3
 - contract: 'index_book: per owed row'
   statements:
     update books_indexbookwork: 1
@@ -74,19 +74,19 @@ costs:
     select clock_timestamp(): 5
 - contract: 'print_order: one delivery'
   statements:
-    begin: 2
-    commit: 2
+    begin: 3
+    commit: 3
     insert due_effectattempt: 1
     insert orders_printevidence: 1
     lock due_effectattempt: 1
     lock orders_printorder: 1
-    lock orders_printwork: 1
+    lock orders_printwork: 2
     read orders_printevidence: 2
     release savepoint: 1
     savepoint: 1
     update due_effectattempt: 2
     update orders_printorder: 1
-    update orders_printwork: 2
+    update orders_printwork: 3
 - contract: 'print_order: per owed row'
   statements:
     update orders_printwork: 1
@@ -111,7 +111,7 @@ costs:
     lock catalog_catalogwork: 1
     read catalog_catalogwork: 1
     update catalog_catalogentry: 1
-    update catalog_catalogwork: 2
+    update catalog_catalogwork: 3
     update due_effectattempt: 2
 - contract: 'project_catalog: per owed row'
   statements:
@@ -136,7 +136,7 @@ costs:
     read scheduled_publication: 1
     update due_effectattempt: 2
     update scheduled_publication: 1
-    update scheduled_publicationdeadline: 2
+    update scheduled_publicationdeadline: 3
 - contract: 'publish_at_deadline: per owed row'
   statements:
     update scheduled_publicationdeadline: 1
@@ -154,7 +154,7 @@ costs:
     lock books_book: 1
     lock books_publishbookwork: 1
     update books_book: 1
-    update books_publishbookwork: 2
+    update books_publishbookwork: 3
 - contract: 'publish_book: per owed row'
   statements:
     update books_publishbookwork: 1
@@ -172,7 +172,7 @@ costs:
     lock documents_document: 1
     lock documents_publicationwork: 1
     update documents_document: 1
-    update documents_publicationwork: 2
+    update documents_publicationwork: 3
 - contract: 'publish_document: per owed row'
   statements:
     update documents_publicationwork: 1
