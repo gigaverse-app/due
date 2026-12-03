@@ -78,6 +78,10 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
 ):
     execution_contract: ClassVar[ReplayContract] = ReplayContract.EVIDENCE_REQUIRED
     rejection_type: ClassVar[type[EffectRejection]] = EffectRejection
+    # Set True when validate_applied_effect_evidence inspects only the result in
+    # memory and never requires an open transaction or row locks. Unlocks single-
+    # statement autocommit inline receipt persistence and fused bulk completion.
+    pure_evidence_validation: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -292,23 +296,48 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         """Commit an exact late receipt; return canonical evidence when already read."""
         return self._record_effect_evidence(attempt, result)
 
+    def _validate_pure_evidence(self, attempt: EffectAttempt, result: ResultT) -> bool:
+        """Validate result in memory for ``pure_evidence_validation`` operations.
+
+        Preserves ``NOT_APPLIED`` contradiction precedence if validation fails.
+        Returns True once validation has run (or the default no-op validator is inherited).
+        """
+        if inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence"):
+            return True
+        try:
+            self.validate_applied_effect_evidence(result)
+        except Exception as validation_error:
+            with transaction.atomic():
+                locked = self._lock_evidence_attempt(attempt)
+                if locked.outcome == EffectAttemptOutcome.NOT_APPLIED:
+                    raise ValueError("applied receipt contradicts definite non-application") from validation_error
+            raise
+        return True
+
     def _record_effect_evidence(
         self,
         attempt: EffectAttempt,
         result: ResultT,
         *,
         complete: Callable[[ResultT], bool] | None = None,
+        _validated: bool = False,
     ) -> ResultT | None:
         """Commit validated evidence; a bulk receipt may still leave members unknown."""
         require_autocommit()
+        validated = _validated
+        has_default_validator = inherits_unchanged(
+            type(self), DurableExternalOperation, "validate_applied_effect_evidence"
+        )
         fast_recorder = getattr(self.evidence_store, "_record_inline_fast", None)
         if (
             fast_recorder is not None
             and attempt.work_model == self.model._meta.label_lower
             and attempt.outcome == EffectAttemptOutcome.UNKNOWN
             and attempt.receipt is not None
-            and inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence")
+            and (validated or has_default_validator or self.pure_evidence_validation)
         ):
+            if not validated:
+                validated = self._validate_pure_evidence(attempt, result)
             fast = fast_recorder(attempt, result, complete=complete)
             if fast is not None:
                 return fast
@@ -318,7 +347,8 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
             locked = self._lock_evidence_attempt(attempt)
             if locked.outcome == EffectAttemptOutcome.NOT_APPLIED:
                 raise ValueError("applied receipt contradicts definite non-application")
-            self.validate_applied_effect_evidence(result)
+            if not validated:
+                self.validate_applied_effect_evidence(result)
             retained = self.evidence_store.record_applied(locked, result, complete=complete)
         return retained
 

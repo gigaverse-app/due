@@ -2,6 +2,8 @@
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -12,12 +14,12 @@ from django.db import close_old_connections, connection, connections, models, tr
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
-from due.bulk import BulkOutcome, BulkOutcomeState, BulkResult
+from due.bulk import BulkOutcome, BulkOutcomeState, BulkResult, BulkRetryPolicy
 from due.django.capabilities.bulk import BulkRetryNeeded, DurableBulkExternalOperation
 from due.django.evidence.attempts import attempts_for
 from due.django.identities import attempt_key_field
 from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutcome
-from due.django.runtime.coordination import database_now
+from due.django.runtime.coordination import ContinueAfter, WorkOwnershipLost, database_now
 from due.django.testing import make_due
 from due.errors import EffectOutcomeUnknownError
 from tests.harness.bulk import result
@@ -451,3 +453,282 @@ def test_non_noop_finalize_batch_opts_out_of_phase_b_and_runs_under_fence(compos
     work.refresh_from_db()
     assert work.state == DurableWorkState.SUCCEEDED
     assert observed == [(work.pk, ["a", "b"])]
+
+
+def _non_txn_statements(queries: CaptureQueriesContext) -> tuple[list[str], int]:
+    sqls = [q["sql"] for q in queries]
+    stmts = [sql for sql in sqls if not sql.startswith(("BEGIN", "COMMIT", "SAVEPOINT", "RELEASE"))]
+    return stmts, sum(sql == "COMMIT" for sql in sqls)
+
+
+def _run_in_other_session(fn):
+    def wrapped():
+        try:
+            fn()
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(wrapped).result(timeout=5)
+
+
+def test_fused_custom_projection_scope_and_pure_validation(composed_inline_chunk):
+    """Custom progress_updates + pure_evidence_validation + execution_scope + finalize_batch_is_noop."""
+    events: list[str] = []
+    defer_in_scope = False
+    noop_finalize = True
+    reject_evidence = False
+
+    class ProjectedBulk(ComposedInlineSendChunk):
+        pure_evidence_validation = True
+        fuse_progress_updates_reads = ("product_status",)
+
+        @contextmanager
+        def execution_scope(self, work):
+            events.append("scope_enter")
+            try:
+                if defer_in_scope:
+                    yield ContinueAfter(timedelta(seconds=30), until=None)
+                    return
+                yield None
+            finally:
+                events.append("scope_exit")
+
+        def validate_applied_effect_evidence(self, result):
+            events.append("validate")
+            if reject_evidence:
+                raise ValueError("invalid provider verdict")
+
+        def progress_updates(self, work, progress) -> dict[str, object]:
+            return {"product_status": f"{work.product_status}/done({len(progress.items)})"}
+
+        def finalize_batch_is_noop(self, work, result) -> bool:
+            return noop_finalize
+
+        def finalize_batch(self, work, result) -> None:
+            events.append("finalize")
+
+    operation = _fused_operation(composed_inline_chunk, ProjectedBulk)
+
+    # 1. execution_scope ContinueAfter short-circuits cleanly without sending.
+    defer_in_scope = True
+    deferred = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"], product_status="init")
+    make_due(deferred)
+    assert operation.attempt_execution(deferred.pk)
+    deferred.refresh_from_db()
+    assert deferred.state == DurableWorkState.READY
+    assert SendChunk.calls == []
+    assert events == ["scope_enter", "scope_exit"]
+
+    # 2. Happy path fuses receipt + bulk_progress (from receipt) + product_status + SUCCEEDED in 1 CTE.
+    defer_in_scope = False
+    events.clear()
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"], product_status="init")
+    make_due(work)
+    with CaptureQueriesContext(connection) as queries:
+        assert operation.attempt_execution(work.pk)
+    stmts, commits = _non_txn_statements(queries)
+    # Overriding execution_scope runs claim -> (SELECT FOR UPDATE + INSERT attempt) -> Phase B CTE (4 stmts, 1 COMMIT).
+    assert len(stmts) == 4, stmts
+    assert commits == 1
+    assert "payload AS MATERIALIZED" in stmts[-1]
+    assert "xmin =" in stmts[-1]
+    work.refresh_from_db()
+    assert work.state == DurableWorkState.SUCCEEDED
+    assert work.product_status == "init/done(2)"
+    assert events == ["scope_enter", "validate", "scope_exit"]
+
+    # 3. Non-noop finalize_batch_is_noop opts out of Phase B and runs finalize_batch under fence.
+    noop_finalize = False
+    events.clear()
+    work2 = operation.model.objects.create(universe="acme", bulk_keys=["c"], product_status="init")
+    make_due(work2)
+    assert operation.attempt_execution(work2.pk)
+    work2.refresh_from_db()
+    assert work2.state == DurableWorkState.SUCCEEDED
+    assert work2.product_status == "init/done(1)"
+    assert events == ["scope_enter", "validate", "scope_exit", "finalize"]
+
+    # 4. Pure validation failure runs once and preserves NOT_APPLIED contradiction precedence.
+    noop_finalize = True
+    reject_evidence = True
+    events.clear()
+    bad = operation.model.objects.create(universe="acme", bulk_keys=["d"], product_status="init")
+    make_due(bad)
+    with pytest.raises(EffectOutcomeUnknownError) as exc_info:
+        operation.attempt_execution(bad.pk)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert events == ["scope_enter", "validate", "scope_exit"]
+    assert attempts_for(bad).get().outcome == EffectAttemptOutcome.UNKNOWN
+
+    # If the attempt was concurrently marked NOT_APPLIED, contradiction error wins over validation error.
+    events.clear()
+    contra = operation.model.objects.create(universe="acme", bulk_keys=["e"], product_status="init")
+    make_due(contra)
+
+    def mark_not_applied(self, current, batch, payload):
+        EffectAttempt.objects.filter(pk=batch.attempt_id).update(
+            outcome=EffectAttemptOutcome.NOT_APPLIED,
+            observed_at=database_now(),
+            repair_pending=False,
+            receipt_pending=False,
+        )
+        return super(ProjectedBulk, self).send_batch(current, batch, payload)
+
+    ProjectedBulk.send_batch = mark_not_applied  # type: ignore[method-assign]
+    with pytest.raises(EffectOutcomeUnknownError) as contra_exc:
+        operation.attempt_execution(contra.pk)
+    assert "contradicts definite non-application" in str(contra_exc.value.__cause__)
+
+
+@pytest.mark.parametrize("clear_xmin", [False, True], ids=["via-xmin", "via-check-fields"])
+def test_fused_projection_detects_concurrent_edit_with_and_without_xmin(composed_inline_chunk, clear_xmin, monkeypatch):
+    """Concurrent writes during provider I/O fail the Phase B guard (both xmin and check_fields) and fall back."""
+
+    class ConcurrentEdit(ComposedInlineSendChunk):
+        fuse_progress_updates_reads = ("product_status",)
+
+        def send_batch(self, work, batch, payload):
+            _run_in_other_session(lambda: self.model.objects.filter(pk=work.pk).update(product_status="edited"))
+            return super().send_batch(work, batch, payload)
+
+        def progress_updates(self, work, progress) -> dict[str, object]:
+            return {"product_status": f"{work.product_status}/done"}
+
+    operation = _fused_operation(composed_inline_chunk, ConcurrentEdit)
+    if clear_xmin:
+        orig_try = ConcurrentEdit._try_fused_inline_completion
+
+        def try_without_xmin(self, work, claim, attempt, batch_result, *, work_xmin=None):
+            return orig_try(self, work, claim, attempt, batch_result, work_xmin=None)
+
+        monkeypatch.setattr(ConcurrentEdit, "_try_fused_inline_completion", try_without_xmin)
+
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"], product_status="initial")
+    make_due(work)
+    with CaptureQueriesContext(connection) as queries:
+        assert operation.attempt_execution(work.pk)
+    stmts, _ = _non_txn_statements(queries)
+    cte_sql = next(sql for sql in stmts if "locked_work AS MATERIALIZED" in sql)
+    assert ("xmin =" in cte_sql) is (not clear_xmin)
+    assert ("IS NOT DISTINCT FROM" in cte_sql) is clear_xmin
+
+    work.refresh_from_db()
+    attempt = attempts_for(work).get()
+    assert work.state == DurableWorkState.SUCCEEDED
+    assert work.product_status == "edited/done"
+    assert attempt.outcome == EffectAttemptOutcome.APPLIED
+    assert not attempt.repair_pending and not attempt.receipt_pending
+    assert len(SendChunk.calls) == 1
+
+
+def test_fused_projection_safety_guards(composed_inline_chunk):
+    """Invalid fuse_progress_updates_reads raises at init; projection errors or disallowed fields fall back safely."""
+
+    class BadReadField(ComposedInlineSendChunk):
+        fuse_progress_updates_reads = ("nonexistent_column",)
+
+    with pytest.raises(ValueError, match="fuse_progress_updates_reads"):
+        _fused_operation(composed_inline_chunk, BadReadField)
+
+    # Disallowed field returned by progress_updates falls back without losing receipt durability.
+    class DisallowedUpdate(ComposedInlineSendChunk):
+        fuse_progress_updates_reads = ("product_status",)
+
+        def progress_updates(self, work, progress) -> dict[str, object]:
+            return {"state": DurableWorkState.SUCCEEDED}
+
+    bad_update_op = _fused_operation(composed_inline_chunk, DisallowedUpdate)
+    work_bad = bad_update_op.model.objects.create(universe="acme", bulk_keys=["a"])
+    make_due(work_bad)
+    with pytest.raises(ValueError, match="progress_updates"):
+        bad_update_op.attempt_execution(work_bad.pk)
+    attempt = attempts_for(work_bad).get()
+    assert attempt.outcome == EffectAttemptOutcome.APPLIED and attempt.repair_pending
+
+    # Exception inside progress_updates falls back so the APPLIED receipt commits independently.
+    class ExplodingProjection(ComposedInlineSendChunk):
+        fuse_progress_updates_reads = ("product_status",)
+
+        def progress_updates(self, work, progress) -> dict[str, object]:
+            raise RuntimeError("projection error")
+
+    boom_op = _fused_operation(composed_inline_chunk, ExplodingProjection)
+    work_boom = boom_op.model.objects.create(universe="acme", bulk_keys=["b"])
+    make_due(work_boom)
+    with pytest.raises(RuntimeError, match="projection error"):
+        boom_op.attempt_execution(work_boom.pk)
+    attempt_boom = attempts_for(work_boom).get()
+    assert attempt_boom.outcome == EffectAttemptOutcome.APPLIED and attempt_boom.repair_pending
+    composed_inline_chunk.recover()
+    work_boom.refresh_from_db()
+    assert work_boom.state == DurableWorkState.SUCCEEDED
+    assert len(SendChunk.calls) == 2
+
+
+def test_fused_partial_round_retains_xmin_and_fresh_claim_skips_redundant_update(composed_inline_chunk):
+    """Partial rounds fuse progress + return new_xmin for round 2; fresh claim _effect_entry avoids work UPDATE."""
+
+    class MultiRoundProjected(ComposedInlineSendChunk):
+        fuse_progress_updates_reads = ("product_status",)
+
+        def before_batch(self, work):
+            return None
+
+        def progress_updates(self, work, progress) -> dict[str, object]:
+            done = sum(1 for item in progress.items if item.state is BulkOutcomeState.COMPLETE)
+            return {"product_status": f"done={done}"}
+
+    operation = replace(
+        _fused_operation(composed_inline_chunk, MultiRoundProjected),
+        bulk_policy=BulkRetryPolicy(max_rounds=2, wall_clock_budget=timedelta(seconds=30), delay=None),
+    )
+    SendChunk.script.extend(
+        [
+            BulkResult(
+                items=(
+                    result("a").items[0],
+                    BulkOutcome(key="b", state=BulkOutcomeState.RETRYABLE, reason="throttle"),
+                )
+            ),
+            result("b"),
+        ]
+    )
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"], product_status="init")
+    make_due(work)
+
+    with CaptureQueriesContext(connection) as queries:
+        assert operation.attempt_execution(work.pk)
+
+    stmts, _ = _non_txn_statements(queries)
+    work_table = connection.ops.quote_name(operation.model._meta.db_table)
+    # Between claim UPDATE and round-1 attempt INSERT, fresh-claim _effect_entry uses SELECT FOR UPDATE (no UPDATE).
+    first_insert_idx = next(i for i, sql in enumerate(stmts) if "INSERT INTO" in sql and "due_effectattempt" in sql)
+    work_updates_before_attempt = [sql for sql in stmts[1:first_insert_idx] if f"UPDATE {work_table}" in sql]
+    assert work_updates_before_attempt == [], stmts[: first_insert_idx + 1]
+
+    # Round 1 uses fused Phase B with xmin =; after resume() renews the lease, round 2 falls back to check_fields.
+    fused_ctes = [sql for sql in stmts if "locked_work AS MATERIALIZED" in sql]
+    assert len(fused_ctes) == 2, stmts
+    assert "xmin =" in fused_ctes[0], fused_ctes[0]
+    assert "IS NOT DISTINCT FROM" in fused_ctes[1], fused_ctes[1]
+
+    work.refresh_from_db()
+    assert work.state == DurableWorkState.SUCCEEDED
+    assert work.product_status == "done=2"
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
+    assert SendChunk.calls == [(work.pk, ("a", "b")), (work.pk, ("b",))]
+
+    # Stolen fence before _effect_entry is still rejected even inside the fresh-claim window.
+    stolen = operation.model.objects.create(universe="acme", bulk_keys=["c"], product_status="init")
+    make_due(stolen)
+
+    class StealInBeforeBatch(MultiRoundProjected):
+        def before_batch(self, work):
+            self.model.objects.filter(pk=work.pk).update(fencing_token=uuid4())
+            return None
+
+    stolen_op = _fused_operation(composed_inline_chunk, StealInBeforeBatch)
+    with pytest.raises(WorkOwnershipLost):
+        stolen_op.attempt_execution(stolen.pk)
+    assert attempts_for(stolen).count() == 0
