@@ -8,6 +8,7 @@ bounded JSON, never one work row per item. Claims, fencing, retry budgets and
 recovery remain core-owned. Verdict semantics and reducers live in ``due.bulk``.
 """
 
+import dis
 import json
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -16,11 +17,12 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import cache, cached_property, partial
-from typing import Any, ClassVar, final
+from types import CodeType
+from typing import Any, ClassVar, cast, final
 from uuid import UUID
 
 from django.contrib.postgres.fields import ArrayField
-from django.db import DEFAULT_DB_ALIAS, connection, models, transaction
+from django.db import DEFAULT_DB_ALIAS, DatabaseError, connection, models, transaction
 from django.db.models import F, Func, OuterRef, Q, QuerySet, Subquery, Value
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -54,18 +56,20 @@ from due.django.evidence.attempts import (
 from due.django.evidence.effect_evidence import AppliedEffectEvidenceStore, StoredAppliedEffectEvidence
 from due.django.identities import WorkId
 from due.django.models import DurableWork, DurableWorkState, EffectAttempt, EffectAttemptOutcome, UniverseDurableWork
-from due.django.runtime._sql import inline_receipt_update_sql, write_db_alias
+from due.django.runtime._sql import execute_fused_inline_bulk_completion, inline_receipt_update_sql, write_db_alias
 from due.django.runtime.coordination import (
     ContinueAfter,
     WorkClaim,
     WorkExecutionContext,
     WorkFailureDisposition,
     WorkOwnershipLost,
+    _ClaimAttemptSpec,
     _PreparedWorkUpdates,
     _resolve_statement_clock,
     database_now,
     finalize_under_fence,
     lock_work_owner,
+    pin_work_beneficiary,
     renew_work,
     require_autocommit,
     require_fenced_settlement,
@@ -73,7 +77,7 @@ from due.django.runtime.coordination import (
     settle_locked_work,
     unknown_locked_work,
 )
-from due.django.runtime.metrics import RecoveryPhase
+from due.django.runtime.metrics import DurableWorkOperation, RecoveryPhase, record_work_operation
 from due.django.runtime.recovery_pass import RecoveryStep, ends_the_tick
 from due.django.runtime.settlement_batch import _SettlementBatch
 from due.django.runtime.settlement_writes import can_combine_saves, finish_receipt
@@ -81,6 +85,22 @@ from due.errors import EffectNotAppliedError, EffectOutcomeUnknownError, EffectR
 
 _EMPTY_BULK_RESULT: BulkResult[Any] = BulkResult.model_construct(_fields_set={"items"}, items=(), diagnostics=None)
 _IMMUTABLE_SCALARS = (str, int, float, bool, bytes, type(None), UUID, datetime, date, timedelta, Decimal, Enum)
+
+
+@cache
+def _is_noop_code(code: CodeType) -> bool:
+    instructions = [
+        (inst.opname, inst.argval) for inst in dis.Bytecode(code) if inst.opname not in ("RESUME", "NOP", "CACHE")
+    ]
+    return instructions in (
+        [("RETURN_CONST", None)],
+        [("LOAD_CONST", None), ("RETURN_VALUE", None)],
+    )
+
+
+def _is_noop_callable(fn: object) -> bool:
+    code = getattr(fn, "__code__", None)
+    return isinstance(code, CodeType) and _is_noop_code(code)
 
 
 @cache
@@ -261,14 +281,10 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
             attempt.receipt = receipt
         return retained, tuple(fields)
 
-    def _record_inline_fast(
-        self,
-        attempt: EffectAttempt,
-        result: BulkResult[ResultT],
-        *,
-        complete: Callable[[BulkResult[ResultT]], bool] | None = None,
-    ) -> BulkResult[ResultT] | None:
-        """Single-statement conditional UPDATE for fresh inline bulk receipts; returns None to fall back."""
+    def _prepare_inline_fast(
+        self, attempt: EffectAttempt, result: BulkResult[ResultT]
+    ) -> tuple[BulkResult[ResultT], list[Any], dict[str, Any], str] | None:
+        """Prepare a merged inline receipt payload; returns None if caller must use the locked path."""
         if (
             type(self) is not BulkEvidenceStore
             or self.model is not None
@@ -278,15 +294,28 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
             or write_db_alias(EffectAttempt) != DEFAULT_DB_ALIAS
         ):
             return None
-        use_now, observed_at = _resolve_statement_clock(database_now)
-        if not use_now and observed_at is None:
-            return None
-
         retained, new_receipt, result_changed, _ = self._merge_inline_receipt(attempt.receipt, result)
         if not result_changed:
             # Duplicate or diagnostics-only writes retain the locked path so
             # receipt_pending semantics stay exact.
             return None
+        return retained, new_receipt["result"], new_receipt, json.dumps(attempt.receipt)
+
+    def _record_inline_fast(
+        self,
+        attempt: EffectAttempt,
+        result: BulkResult[ResultT],
+        *,
+        complete: Callable[[BulkResult[ResultT]], bool] | None = None,
+    ) -> BulkResult[ResultT] | None:
+        """Single-statement conditional UPDATE for fresh inline bulk receipts; returns None to fall back."""
+        use_now, observed_at = _resolve_statement_clock(database_now)
+        if not use_now and observed_at is None:
+            return None
+        prepared = self._prepare_inline_fast(attempt, result)
+        if prepared is None:
+            return None
+        retained, _encoded, new_receipt, old_receipt_json = prepared
         mark_applied = complete is None or complete(retained)
 
         key_field = "work_id" if attempt.work_id is not None else "work_uuid"
@@ -308,7 +337,7 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
                 work_identity,
                 attempt.desired_revision,
                 attempt.claim_token,
-                json.dumps(attempt.receipt),
+                old_receipt_json,
             )
         )
         with connection.cursor() as cursor:
@@ -599,6 +628,35 @@ class DurableBulkExternalOperation[
         self._check_new_batch(work)
         return super()._desired_work(owner=owner, work=work)
 
+    def _claim_attempt_spec(self) -> _ClaimAttemptSpec | None:
+        if (
+            self.receipt_model is None
+            and self.model.work_owner_field is None
+            and self.eligibility is None
+            and inherits_unchanged(self.model, DurableWork, "has_possible_effect")
+            and self.model._possible_effect_attempts is BulkExternalOperationWork._possible_effect_attempts
+            and inherits_unchanged(type(self), DurableExternalOperation, "finalize_started")
+            and inherits_unchanged(
+                type(self),
+                DurableBulkExternalOperation,
+                "apply",
+                "before_batch",
+                "_before_attempt_commits",
+                "_initial_effect_receipt",
+                "_crossing_members",
+                "_record_crossing",
+                "pending_keys",
+                "_progress",
+            )
+        ):
+            return _ClaimAttemptSpec(
+                evidence_mode="bulk",
+                inline_bulk=True,
+                wall_clock_budget=self.bulk_policy.wall_clock_budget,
+                max_rounds=self.bulk_policy.max_rounds,
+            )
+        return None
+
     def _record_crossing(
         self, claim: WorkClaim[WorkT], *, renew_for: timedelta | None = None
     ) -> tuple[EffectAttempt, Callable[[WorkT], AppliedEffectEvidence[BulkResult[ResultT]] | BulkResult[ResultT]]]:
@@ -824,18 +882,24 @@ class DurableBulkExternalOperation[
 
         def step() -> BulkStep:
             nonlocal last, continuation
-            continuation = self.before_batch(work)
-            if continuation is not None:
-                return BulkStep.STOP
+            pre_recorded = context._success.consume_pre_recorded_attempt()
+            if pre_recorded is None:
+                continuation = self.before_batch(work)
+                if continuation is not None:
+                    return BulkStep.STOP
             # Reuse the scalar crossing: current claim guard, pre-I/O committed
             # EffectAttempt, classified rejection and canonical receipt commit.
             try:
-                crossing, recorded = super(DurableBulkExternalOperation, self)._apply_with_evidence(work, context)
+                crossing, recorded, settled_complete = self._run_bulk_crossing(work, context, pre_recorded)
             except EffectNotAppliedError as rejected:
                 if rejected.rejection.disposition is WorkFailureDisposition.TERMINAL:
                     raise
                 return after_rejection(rejected)
             last = crossing
+            if settled_complete:
+                context._success.result = crossing
+                context._success.completed = True
+                return BulkStep.STOP
             # The writer returns only after committing its canonical merge.
             # Unknown members can still gain late evidence and must be reloaded.
             retained = recorded
@@ -890,18 +954,179 @@ class DurableBulkExternalOperation[
         def exhausted(reason: RetryLimit) -> None:
             raise BulkRetryNeeded(reason.value)
 
-        run_bulk(
-            step=step,
-            ready=lambda: bool(self.pending_keys(work)),
-            resume=lambda: renew_work(context.claim, lease_duration=context.lease_duration),
-            exhausted=exhausted,
-            policy=self.bulk_policy,
-        )
+        if context._success.first_round_budget_exhausted:
+            if self.pending_keys(work):
+                exhausted(RetryLimit.ELAPSED)
+        else:
+            run_bulk(
+                step=step,
+                ready=lambda: bool(self.pending_keys(work)),
+                resume=lambda: renew_work(context.claim, lease_duration=context.lease_duration),
+                exhausted=exhausted,
+                policy=self.bulk_policy,
+                _started_monotonic=context._success.started_monotonic,
+                _first_round_budget_checked=context._success.first_round_budget_checked,
+            )
         if continuation is not None:
             return continuation
         if last is None:
             raise WorkOwnershipLost("bulk execution stopped without a settled crossing")
         return last
+
+    def _run_bulk_crossing(
+        self,
+        work: WorkT,
+        context: WorkExecutionContext[WorkT],
+        pre_recorded: EffectAttempt | None,
+    ) -> tuple[EffectAttempt, BulkResult[ResultT] | None, bool]:
+        """Run one bulk crossing, reusing a pre-recorded attempt and fusing post-I/O completion when eligible."""
+        fuse_completion = context._success.allow_fused_completion and self._can_fuse_inline_completion()
+        if pre_recorded is None and not fuse_completion:
+            crossing, recorded = super()._apply_with_evidence(work, context)
+            return crossing, recorded, False
+
+        if pre_recorded is not None:
+            require_autocommit()
+            if pre_recorded.receipt is None:
+                raise EffectAttempt.DoesNotExist("the crossing has no captured inline receipt")
+            batch = CapturedBatch(pre_recorded.pk, tuple(pre_recorded.receipt["members"]))
+            crossing = pre_recorded
+            raw_result = self._invoke_provider_crossing(
+                crossing, lambda current: self._perform_batch(current, batch), work
+            )
+        else:
+            with context._effect_entry() as renew_for:
+                crossing, perform = self._record_crossing(context.claim, renew_for=renew_for)
+                raw_result = self._invoke_provider_crossing(crossing, perform, work)
+
+        if fuse_completion:
+            try:
+                settled_complete, recorded = self._try_fused_inline_completion(
+                    work, context.claim, crossing, raw_result
+                )
+            except Exception as error:
+                raise EffectOutcomeUnknownError("provider receipt was not committed") from error
+            if settled_complete:
+                return crossing, recorded, True
+            if recorded is not None:
+                return crossing, recorded, False
+        try:
+            recorded = self.record_applied_effect_evidence(crossing, raw_result)
+        except Exception as error:
+            raise EffectOutcomeUnknownError("provider receipt was not committed") from error
+        return crossing, recorded, False
+
+    def _can_fuse_inline_completion(self) -> bool:
+        return (
+            self.combine_completed_progress
+            and self.on_applied is None
+            and self.model.work_owner_field is None
+            and self._can_clear_inline_attempt_with_completion()
+            and can_combine_saves(self.model)
+            and can_combine_saves(EffectAttempt)
+            and write_db_alias(self.model) == DEFAULT_DB_ALIAS
+            and write_db_alias(EffectAttempt) == DEFAULT_DB_ALIAS
+            and inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence")
+            and inherits_unchanged(
+                type(self),
+                DurableBulkExternalOperation,
+                "apply",
+                "record_applied_effect_evidence",
+                "progress_updates",
+                "_progress",
+                "_prepare_progress",
+                "_record_progress",
+                "_prepare_success",
+                "finalize_applied",
+                "_finalize_applied",
+            )
+            and _is_noop_callable(type(self).finalize_batch)
+        )
+
+    def _try_fused_inline_completion(
+        self,
+        work: WorkT,
+        claim: WorkClaim[WorkT],
+        attempt: EffectAttempt,
+        result: BulkResult[ResultT],
+    ) -> tuple[bool, BulkResult[ResultT] | None]:
+        """Try committing inline APPLIED receipt and SUCCEEDED work in one atomic CTE.
+
+        Returns ``(settled_complete, recorded)``:
+        - ``(True, retained)``: both receipt and work settlement committed.
+        - ``(False, retained)``: receipt committed with repair_pending=True (fence lost or work update suppressed).
+        - ``(False, None)``: nothing committed; caller must fall back to ordinary receipt recording.
+        """
+        if (
+            attempt.work_model != self.model._meta.label_lower
+            or attempt.outcome != EffectAttemptOutcome.UNKNOWN
+            or attempt.receipt is None
+        ):
+            return False, None
+        use_now, _ = _resolve_statement_clock(database_now)
+        if not use_now:
+            return False, None
+        prepared_inline = self.evidence_store._prepare_inline_fast(attempt, result)
+        if prepared_inline is None:
+            return False, None
+        retained, encoded_items, new_receipt, old_receipt_json = prepared_inline
+        if not retained.complete:
+            return False, None
+
+        old_progress = work.bulk_progress
+        if not old_progress and attempt.receipt["members"] == work.bulk_keys:
+            if len(retained.items) != len(work.bulk_keys) or any(
+                item.state is not BulkOutcomeState.COMPLETE for item in retained.items
+            ):
+                return False, None
+            encoded_progress = encoded_items
+        else:
+            predicted = advance_progress(work.bulk_keys, self._progress(work), retained)
+            if batch_state(work.bulk_keys, predicted) is not BulkOutcomeState.COMPLETE:
+                return False, None
+            encoded_progress = self.progress_adapter.dump_python(predicted, mode="json")["items"]
+
+        key_field = "work_id" if attempt.work_id is not None else "work_uuid"
+        work_identity = attempt.work_id if key_field == "work_id" else attempt.work_uuid
+        try:
+            completed_at, updated_at, recorded_id = execute_fused_inline_bulk_completion(
+                work,
+                claim_token=claim.token,
+                desired_revision=claim.desired_revision,
+                old_progress_json=json.dumps(old_progress),
+                new_progress_json=json.dumps(encoded_progress),
+                attempt_id=attempt.pk,
+                attempt_table=EffectAttempt._meta.db_table,
+                work_model_label=attempt.work_model,
+                key_column=key_field,
+                work_identity=work_identity,
+                old_receipt_json=old_receipt_json,
+                new_receipt_json=json.dumps(new_receipt),
+            )
+        except DatabaseError:
+            # If a work-row column constraint or DB trigger rolled back the CTE, fall back
+            # so the provider receipt still commits independently.
+            return False, None
+        if recorded_id is None:
+            return False, None
+        attempt.outcome = EffectAttemptOutcome.APPLIED
+        attempt.receipt = new_receipt
+        if completed_at is not None:
+            attempt.repair_pending = False
+            attempt.receipt_pending = False
+            work.state = DurableWorkState.SUCCEEDED
+            work.applied_revision = claim.desired_revision
+            work.lease_expires_at = None
+            work.completed_at = cast(datetime, completed_at)
+            work.last_error_code = ""
+            work.updated_at = cast(datetime, updated_at)
+            work.bulk_progress = encoded_progress
+            pin_work_beneficiary(work)
+            record_work_operation(self.model._meta.label_lower, DurableWorkOperation.SUCCEEDED)
+            return True, retained
+        attempt.repair_pending = True
+        attempt.receipt_pending = True
+        return False, retained
 
     def _can_clear_inline_attempt_with_completion(self) -> bool:
         return (

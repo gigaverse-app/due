@@ -222,20 +222,28 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         attempt, _ = self._apply_with_evidence(work, context)
         return attempt
 
+    def _invoke_provider_crossing(
+        self,
+        attempt: EffectAttempt,
+        perform: Callable[[WorkT], ResultT | AppliedEffectEvidence[ResultT]],
+        work: WorkT,
+    ) -> ResultT:
+        try:
+            return effect_result(perform(work))
+        except EffectNotAppliedError as rejection:
+            decision = self._record_rejection_or_unknown(attempt, rejection.rejection)
+            # Live settlement uses exactly the validated contract recovery reads.
+            raise EffectNotAppliedError(decision) from None
+        except Exception as error:
+            raise EffectOutcomeUnknownError(type(error).__name__) from error
+
     def _apply_with_evidence(
         self, work: WorkT, context: WorkExecutionContext[WorkT]
     ) -> tuple[EffectAttempt, ResultT | None]:
         """Run the scalar crossing and retain evidence already read by its writer."""
         with context._effect_entry() as renew_for:
             attempt, perform = self._record_crossing(context.claim, renew_for=renew_for)
-            try:
-                result = effect_result(perform(work))
-            except EffectNotAppliedError as rejection:
-                decision = self._record_rejection_or_unknown(attempt, rejection.rejection)
-                # Live settlement uses exactly the validated contract recovery reads.
-                raise EffectNotAppliedError(decision) from None
-            except Exception as error:
-                raise EffectOutcomeUnknownError(type(error).__name__) from error
+            result = self._invoke_provider_crossing(attempt, perform, work)
             try:
                 retained = self.record_applied_effect_evidence(attempt, result)
             except Exception as error:

@@ -42,6 +42,7 @@ from due.django.runtime.coordination import (
     WakeAction,
     WorkExecutionContext,
     WorkFailureDisposition,
+    _ClaimAttemptSpec,
     _PreparedWorkUpdates,
     _WorkCompletion,
     claim_work,
@@ -486,6 +487,9 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
     ) -> bool:
         return self._attempt_execution(work_id, delivery_token, expected_revision=expected_revision)
 
+    def _claim_attempt_spec(self) -> _ClaimAttemptSpec | None:
+        return None
+
     def _attempt_execution(
         self,
         work_id: WorkId,
@@ -514,6 +518,7 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
             database_only=self._database_only,
             eligibility=self.eligibility,
             _completion=completion,
+            _claim_attempt=self._claim_attempt_spec(),
             fusion=self.claim_fusion,
             fusion_window=self.claim_fusion_window,
         )
