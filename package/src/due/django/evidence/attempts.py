@@ -3,14 +3,15 @@
 See docs/architecture.md for Due's guarantees and integration boundaries.
 """
 
+import json
 import logging
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
-from typing import cast
-from uuid import UUID
+from typing import Any, cast
+from uuid import UUID, uuid7
 
-from django.db import transaction
+from django.db import DEFAULT_DB_ALIAS, connection, transaction
 from django.db.models import Count, Exists, OuterRef, Q, QuerySet
 from pydantic import JsonValue
 
@@ -25,6 +26,15 @@ from due.django.models import (
     RepairSettledBy,
 )
 from due.django.runtime import coordination
+from due.django.runtime._sql import (
+    EvidenceMode,
+    hydrate_started_effect_attempt,
+    insert_checked_attempt_sql,
+    lock_attempt_work_sql,
+    observe_outcome_sql,
+    record_attempt_cte_sql,
+    write_db_alias,
+)
 from due.django.runtime.coordination import (
     WorkClaim,
     WorkExecutionContext,
@@ -35,6 +45,7 @@ from due.django.runtime.coordination import (
     require_autocommit,
 )
 from due.django.runtime.metrics import record_pending_effect_attempts
+from due.django.runtime.settlement_writes import can_combine_saves
 from due.errors import EffectNotAppliedError, EffectOutcomeUnknownError, EffectRejection
 
 logger = logging.getLogger(__name__)
@@ -142,8 +153,8 @@ def applied_effect_call[WorkT: DurableWork](context: WorkExecutionContext[WorkT]
     UNKNOWN. Operations requiring a validated result receipt must instead use
     DurableExternalOperation's atomic receipt storage.
     """
-    with context.external_call():
-        attempt = record_effect_attempt(context.claim)
+    with context._effect_entry() as renew_for:
+        attempt = record_effect_attempt(context.claim, renew_for=renew_for)
         try:
             yield attempt
         except EffectNotAppliedError:
@@ -152,15 +163,183 @@ def applied_effect_call[WorkT: DurableWork](context: WorkExecutionContext[WorkT]
         observe_effect_outcome(attempt, EffectAttemptOutcome.APPLIED)
 
 
+def _cte_evidence_mode(model: type[DurableWork]) -> EvidenceMode | None:
+    if not model.requires_effect_evidence:
+        return "none"
+    if not inherits_unchanged(model, DurableWork, "has_possible_effect"):
+        return None
+    method = model._possible_effect_attempts
+    if method is DurableWork._possible_effect_attempts:
+        return "scalar"
+    if getattr(method, "__qualname__", None) == "BulkExternalOperationWork._possible_effect_attempts":
+        return "bulk"
+    return None
+
+
+def _record_effect_attempt_cte[WorkT: DurableWork](
+    claim: WorkClaim[WorkT],
+    *,
+    renew_for: timedelta | None,
+    receipt_obj: JsonValue,
+    expected_progress: object | None,
+    expected_keys: object | None,
+    check_progress: bool,
+) -> EffectAttempt | None:
+    """Fast static-SQL pre-call attempt recording; returns None to fall back.
+
+    Work requiring existing-evidence checks runs the lock and evidence-checked
+    insert as two statements inside one transaction so PostgreSQL READ COMMITTED
+    acquires a fresh post-lock snapshot after any lock wait.
+    """
+    model = claim.model
+    alias = write_db_alias(model)
+    if (
+        coordination._read_database_clock is not coordination._default_read_database_clock
+        or not can_combine_saves(model)
+        or not can_combine_saves(EffectAttempt)
+        or alias != DEFAULT_DB_ALIAS
+        or write_db_alias(EffectAttempt) != DEFAULT_DB_ALIAS
+    ):
+        return None
+    evidence_mode = _cte_evidence_mode(model)
+    if evidence_mode is None:
+        return None
+
+    renew = renew_for is not None
+    key_field = attempt_key_field(model)
+    stored = claim.uncommitted
+    state = DurableWorkState.CLAIMED.value if stored is None else stored.state
+    token = claim.token if stored is None else stored.token
+    work_model_label = model._meta.label_lower
+    attempt_id = uuid7()
+    work_id_val = claim.work_id if key_field == "work_id" else None
+    work_uuid_val = claim.work_id if key_field == "work_uuid" else None
+    receipt_json = None if receipt_obj is None else json.dumps(receipt_obj)
+
+    if evidence_mode == "none":
+        sql = record_attempt_cte_sql(model, alias, EffectAttempt._meta.db_table, key_field, check_progress, renew=renew)
+        params: list[Any] = [renew_for] if renew else []
+        params.extend((claim.work_id, state, token, claim.desired_revision))
+        if check_progress:
+            params.append(json.dumps(expected_progress))
+            params.append(json.dumps(expected_keys))
+        params.extend(
+            (
+                attempt_id,
+                work_model_label,
+                work_id_val,
+                work_uuid_val,
+                claim.token,
+                claim.desired_revision,
+                receipt_json,
+            )
+        )
+        with transaction.atomic() if renew else nullcontext():
+            with connection.cursor() as cursor:
+                cursor.execute(sql, params)
+                row = cursor.fetchone()
+            assert row is not None
+            locked_cnt, lease_ok, progress_ok, inserted_id, started_at = row
+            if not locked_cnt or not lease_ok:
+                raise WorkOwnershipLost("provider attempt requires the captured current claim")
+            if not progress_ok:
+                if renew:
+                    transaction.set_rollback(True)
+                return None
+        assert inserted_id is not None and isinstance(started_at, datetime)
+        return hydrate_started_effect_attempt(
+            attempt_id=inserted_id,
+            work_model=work_model_label,
+            key_field=key_field,
+            work_identity=claim.work_id,
+            claim_token=claim.token,
+            desired_revision=claim.desired_revision,
+            receipt=receipt_obj,
+            started_at=started_at,
+            alias=alias,
+        )
+
+    lock_sql = lock_attempt_work_sql(model, alias, check_progress, renew=renew)
+    lock_params: list[Any] = [renew_for] if renew else []
+    lock_params.extend((claim.work_id, state, token, claim.desired_revision))
+
+    insert_sql = insert_checked_attempt_sql(alias, EffectAttempt._meta.db_table, key_field, evidence_mode)
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(lock_sql, lock_params)
+            locked = cursor.fetchone()
+            if locked is None:
+                raise WorkOwnershipLost("provider attempt requires the captured current claim")
+            lease_expires_at = locked[0]
+            if check_progress:
+                row_progress = json.loads(locked[1]) if isinstance(locked[1], str) else locked[1]
+                row_keys = json.loads(locked[2]) if isinstance(locked[2], str) else locked[2]
+                if row_progress != expected_progress or row_keys != expected_keys:
+                    transaction.set_rollback(True)
+                    return None
+            if lease_expires_at is None:
+                raise WorkOwnershipLost("provider attempt requires the captured current claim")
+            cursor.execute(
+                insert_sql,
+                (
+                    work_model_label,
+                    claim.work_id,
+                    attempt_id,
+                    work_model_label,
+                    work_id_val,
+                    work_uuid_val,
+                    claim.token,
+                    claim.desired_revision,
+                    receipt_json,
+                    lease_expires_at,
+                ),
+            )
+            inserted = cursor.fetchone()
+        assert inserted is not None
+        has_possible, inserted_id, started_at = inserted
+        if has_possible:
+            raise EffectOutcomeUnknownError("this occurrence already has a possible or applied provider attempt")
+        if inserted_id is None:
+            raise WorkOwnershipLost("provider attempt requires the captured current claim")
+    assert isinstance(started_at, datetime)
+    return hydrate_started_effect_attempt(
+        attempt_id=inserted_id,
+        work_model=work_model_label,
+        key_field=key_field,
+        work_identity=claim.work_id,
+        claim_token=claim.token,
+        desired_revision=claim.desired_revision,
+        receipt=receipt_obj,
+        started_at=started_at,
+        alias=alias,
+    )
+
+
 def record_effect_attempt[WorkT: DurableWork](
     claim: WorkClaim[WorkT],
     *,
     renew_for: timedelta | None = None,
     before_commit: Callable[[WorkT, EffectAttempt], None] | None = None,
     initial_receipt: Callable[[WorkT], JsonValue] | None = None,
+    _precomputed_receipt: JsonValue = None,
+    _expected_progress: object | None = None,
+    _expected_keys: object | None = None,
+    _check_progress: bool = False,
 ) -> EffectAttempt:
     """Commit an UNKNOWN attempt under the current fence, before external I/O."""
     require_autocommit()
+    if before_commit is None and (initial_receipt is None or _check_progress):
+        fast = _record_effect_attempt_cte(
+            claim,
+            renew_for=renew_for,
+            receipt_obj=_precomputed_receipt,
+            expected_progress=_expected_progress,
+            expected_keys=_expected_keys,
+            check_progress=_check_progress,
+        )
+        if fast is not None:
+            return fast
+
     with transaction.atomic():
         if before_commit is not None:
             lock_work_owner(claim.work)
@@ -204,6 +383,22 @@ def observe_effect_outcome(attempt: EffectAttempt, outcome: EffectAttemptOutcome
     """
     if outcome is EffectAttemptOutcome.UNKNOWN:
         raise ValueError("an observation must provide definite evidence")
+    alias = write_db_alias(EffectAttempt)
+    if can_combine_saves(EffectAttempt) and not connection.in_atomic_block and alias == DEFAULT_DB_ALIAS:
+        use_now, observed_at = coordination._resolve_statement_clock(database_now)
+        if use_now or observed_at is not None:
+            repair_pending = outcome is EffectAttemptOutcome.APPLIED
+            settled_by = RepairSettledBy.RECEIPT.value if not repair_pending else ""
+            sql = observe_outcome_sql(alias, EffectAttempt._meta.db_table, use_now)
+            params: list[Any]
+            if use_now:
+                params = [outcome.value, repair_pending, settled_by, attempt.pk]
+            else:
+                params = [outcome.value, observed_at, repair_pending, settled_by, attempt.pk]
+            with connection.cursor() as cursor:
+                cursor.execute(sql, params)
+                if cursor.rowcount == 1:
+                    return
     with transaction.atomic():
         current = locked_effect_attempt(attempt.pk)
         observe_locked_effect_outcome(current, outcome)

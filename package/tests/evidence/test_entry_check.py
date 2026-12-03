@@ -34,35 +34,19 @@ def test_entry_combines_clock_and_existing_evidence_without_an_extra_read(inline
     claim = prepare_claim(inline_chunk)
     with CaptureQueriesContext(connection) as queries:
         attempt = record_effect_attempt(claim)
-    # Work lock plus combined clock/evidence read, then the UNKNOWN insert.
-    assert sum(query["sql"].startswith("SELECT") for query in queries) == 2
-    assert sum(query["sql"].startswith("INSERT") for query in queries) == 1
+    # Two statements inside one transaction: acquire the work lock first, then
+    # sample post-lock clock_timestamp(), check evidence on a fresh READ COMMITTED
+    # snapshot, and insert the UNKNOWN attempt in one statement.
+    statements = [query["sql"] for query in queries if query["sql"].startswith(("SELECT", "INSERT", "WITH", "UPDATE"))]
+    assert len(statements) == 2, statements
+    assert "FOR UPDATE" in statements[0]
+    assert "clock_timestamp()" in statements[1]
+    assert "INSERT INTO" in statements[1]
     assert attempt.outcome == EffectAttemptOutcome.UNKNOWN
     assert attempt.started_at < claim.work.lease_expires_at
     with pytest.raises(EffectOutcomeUnknownError):
         record_effect_attempt(claim)
     assert attempts_for(claim.work).count() == 1
-
-
-def test_entry_preserves_controlled_clock_and_refuses_expired_lease(inline_chunk):
-    claim = prepare_claim(inline_chunk)
-    boundary = claim.work.lease_expires_at
-    with use_database_clock(lambda: boundary), pytest.raises(WorkOwnershipLost):
-        record_effect_attempt(claim)
-    assert not attempts_for(claim.work).exists()
-    earlier = boundary - timedelta(seconds=1)
-    with use_database_clock(lambda: earlier):
-        attempt = record_effect_attempt(claim)
-    assert attempt.started_at == earlier
-
-
-def test_adopter_evidence_override_remains_authoritative(inline_chunk):
-    claim = prepare_claim(inline_chunk)
-    with patch.object(type(claim.work), "has_possible_effect", return_value=True) as custom:
-        with pytest.raises(EffectOutcomeUnknownError):
-            record_effect_attempt(claim)
-    custom.assert_called_once()
-    assert not attempts_for(claim.work).exists()
 
 
 @pytest.mark.parametrize("renew", [False, True])
@@ -118,3 +102,24 @@ def test_waiting_entry_sees_attempt_committed_by_lock_holder(inline_chunk, renew
         with pytest.raises(EffectOutcomeUnknownError):
             future.result(timeout=5)
     assert attempts_for(work).count() == 1
+
+
+def test_entry_preserves_controlled_clock_and_refuses_expired_lease(inline_chunk):
+    claim = prepare_claim(inline_chunk)
+    boundary = claim.work.lease_expires_at
+    with use_database_clock(lambda: boundary), pytest.raises(WorkOwnershipLost):
+        record_effect_attempt(claim)
+    assert not attempts_for(claim.work).exists()
+    earlier = boundary - timedelta(seconds=1)
+    with use_database_clock(lambda: earlier):
+        attempt = record_effect_attempt(claim)
+    assert attempt.started_at == earlier
+
+
+def test_adopter_evidence_override_remains_authoritative(inline_chunk):
+    claim = prepare_claim(inline_chunk)
+    with patch.object(type(claim.work), "has_possible_effect", return_value=True) as custom:
+        with pytest.raises(EffectOutcomeUnknownError):
+            record_effect_attempt(claim)
+    custom.assert_called_once()
+    assert not attempts_for(claim.work).exists()

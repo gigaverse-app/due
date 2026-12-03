@@ -82,7 +82,6 @@ def test_a_late_stage_takes_a_committed_claim(paid_work: CheckoutWork):
         LOCK_WORK,
         ROLLBACK,
         # The committed claim, then the ordinary transition.
-        LOCK_WORK,
         UPDATE_WORK,
         LOCK_OWNER,
         LOCK_WORK,
