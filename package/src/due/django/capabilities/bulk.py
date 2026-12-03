@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import cache, cached_property, partial
-from typing import Any, ClassVar, cast, final
+from typing import Any, ClassVar, final
 from uuid import UUID
 
 from django.contrib.postgres.fields import ArrayField
@@ -99,14 +99,17 @@ def _allowed_progress_fields(model: type[models.Model], input_fields: tuple[str,
 
 
 def _clone_model[ModelT: BaseModel](model: ModelT) -> ModelT:
-    """Fast copy for flat scalar Pydantic models; falls back to deep copy for nested/mutable values."""
-    if model.__pydantic_extra__ or model.__pydantic_private__:
+    """Fast copy for flat scalar Pydantic models; preserves model_copy semantics without re-running model_post_init."""
+    if (
+        not inherits_unchanged(type(model), BaseModel, "model_copy")
+        or model.__pydantic_extra__
+        or model.__pydantic_private__
+    ):
         return model.model_copy(deep=True)
-    values = model.__dict__
-    for value in values.values():
+    for value in model.__dict__.values():
         if not isinstance(value, _IMMUTABLE_SCALARS):
             return model.model_copy(deep=True)
-    return cast(type[ModelT], type(model)).model_construct(_fields_set=set(model.__pydantic_fields_set__), **values)
+    return model.model_copy(deep=False)
 
 
 def _clone_bulk_result[ResultT: BaseModel](result: BulkResult[ResultT]) -> BulkResult[ResultT]:
@@ -219,29 +222,41 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
     def read_locked(self, attempt: EffectAttempt) -> BulkResult[ResultT]:
         return self._read_inline(attempt) if self.model is None else self.read(attempt)
 
+    def _merge_inline_receipt(
+        self, current_receipt: dict[str, Any], result: BulkResult[ResultT]
+    ) -> tuple[BulkResult[ResultT], dict[str, Any], bool, bool]:
+        """Merge incoming verdicts and optional diagnostics into a copy of an inline receipt."""
+        # Merge the stored fragment directly. Expanding missing members to
+        # UNKNOWN first constructs verdicts the incoming fragment may replace.
+        stored = current_receipt["result"]
+        recorded: BulkResult[ResultT] = (
+            _EMPTY_BULK_RESULT if not stored else self.adapter.validate_python({"items": stored})
+        )
+        retained = merge_bulk_evidence(current_receipt["members"], recorded, self.adapter.validate_python(result))
+        encoded = self.adapter.dump_python(retained, mode="json")["items"]
+        receipt = dict(current_receipt)
+        result_changed = encoded != stored
+        if result_changed:
+            receipt["result"] = encoded
+        diagnostics_changed = result.diagnostics is not None and result.diagnostics != receipt.get("diagnostics")
+        if diagnostics_changed:
+            # The attempt lock serializes diagnostic and late-evidence writers.
+            # Metadata never changes replay permission or settlement debt.
+            receipt["diagnostics"] = result.diagnostics
+        return retained, receipt, result_changed, diagnostics_changed
+
     def _stage_inline(
         self, attempt: EffectAttempt, result: BulkResult[ResultT]
     ) -> tuple[BulkResult[ResultT], tuple[str, ...]]:
         if attempt.receipt is None:
             raise EffectAttempt.DoesNotExist("the crossing has no captured inline receipt")
-        # Merge the stored fragment directly. Expanding missing members to
-        # UNKNOWN first constructs verdicts the incoming fragment may replace.
-        stored = attempt.receipt["result"]
-        recorded = _EMPTY_BULK_RESULT if not stored else self.adapter.validate_python({"items": stored})
-        retained = merge_bulk_evidence(attempt.receipt["members"], recorded, self.adapter.validate_python(result))
-        encoded = self.adapter.dump_python(retained, mode="json")["items"]
+        retained, receipt, result_changed, diagnostics_changed = self._merge_inline_receipt(attempt.receipt, result)
         fields: list[str] = []
-        receipt = dict(attempt.receipt)
-        if encoded != receipt["result"]:
-            receipt["result"] = encoded
+        if result_changed:
             attempt.receipt_pending = True
             fields.extend(("receipt", "receipt_pending"))
-        if result.diagnostics is not None and result.diagnostics != receipt.get("diagnostics"):
-            # The attempt lock serializes diagnostic and late-evidence writers.
-            # Metadata never changes replay permission or settlement debt.
-            receipt["diagnostics"] = result.diagnostics
-            if "receipt" not in fields:
-                fields.append("receipt")
+        elif diagnostics_changed:
+            fields.append("receipt")
         if fields:
             attempt.receipt = receipt
         return retained, tuple(fields)
@@ -255,7 +270,8 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
     ) -> BulkResult[ResultT] | None:
         """Single-statement conditional UPDATE for fresh inline bulk receipts; returns None to fall back."""
         if (
-            self.model is not None
+            type(self) is not BulkEvidenceStore
+            or self.model is not None
             or attempt.receipt is None
             or attempt.outcome != EffectAttemptOutcome.UNKNOWN
             or not can_combine_saves(EffectAttempt)
@@ -266,23 +282,11 @@ class BulkEvidenceStore[ResultT: BaseModel](AppliedEffectEvidenceStore[BulkResul
         if not use_now and observed_at is None:
             return None
 
-        members = attempt.receipt["members"]
-        stored_result = attempt.receipt["result"]
-        recorded: BulkResult[ResultT] = (
-            _EMPTY_BULK_RESULT if not stored_result else self.adapter.validate_python({"items": stored_result})
-        )
-        incoming = self.adapter.validate_python(result)
-        retained = merge_bulk_evidence(members, recorded, incoming)
-        encoded = self.adapter.dump_python(retained, mode="json")["items"]
-        if encoded == stored_result:
+        retained, new_receipt, result_changed, _ = self._merge_inline_receipt(attempt.receipt, result)
+        if not result_changed:
             # Duplicate or diagnostics-only writes retain the locked path so
             # receipt_pending semantics stay exact.
             return None
-
-        new_receipt = dict(attempt.receipt)
-        new_receipt["result"] = encoded
-        if result.diagnostics is not None and result.diagnostics != new_receipt.get("diagnostics"):
-            new_receipt["diagnostics"] = result.diagnostics
         mark_applied = complete is None or complete(retained)
 
         key_field = "work_id" if attempt.work_id is not None else "work_uuid"
@@ -607,6 +611,8 @@ class DurableBulkExternalOperation[
                 "_before_attempt_commits",
                 "_initial_effect_receipt",
                 "_crossing_members",
+                "pending_keys",
+                "_progress",
             )
         ):
             members = self._crossing_members(claim.work)

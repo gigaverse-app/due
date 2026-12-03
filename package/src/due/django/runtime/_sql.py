@@ -15,16 +15,30 @@ from uuid import UUID
 from django.db import connections, models, router
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models.functions import Now
+from django.db.models.signals import post_init, pre_init
 
 from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutcome
 from due.django.runtime.counters import CLAIM_COUNTER_CEILING
 
 EvidenceMode = Literal["none", "scalar", "bulk"]
+_MODEL_FROM_DB = getattr(models.Model.from_db, "__func__", None)
+_MODEL_INIT = models.Model.__init__
+_FETCH_ONE = getattr(models, "FETCH_ONE", None)
 
 
 def write_db_alias(model: type[models.Model]) -> str:
     """Return Django's write-routed database alias without consulting db_for_read."""
     return router.db_for_write(model)
+
+
+def has_standard_model_loader(model: type[models.Model]) -> bool:
+    """True when model uses Django's default loader without custom hooks or init signals."""
+    return (
+        getattr(model.from_db, "__func__", None) is _MODEL_FROM_DB
+        and model.__init__ is _MODEL_INIT
+        and not pre_init.has_listeners(model)
+        and not post_init.has_listeners(model)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,14 +115,19 @@ def hydrate_row[RowT: models.Model](
 ) -> RowT:
     """Construct a model instance from a DB row, running Django field converters and from_db."""
     meta = model_sql_meta(model, alias)
+    values: Sequence[Any]
     if not meta.converters:
-        return model.from_db(alias, meta.attnames, row)
-    values = list(row)
-    for idx, col_expr, convs in meta.converters:
-        value = values[idx]
-        for converter in convs:
-            value = converter(value, col_expr, db)
-        values[idx] = value
+        values = row
+    else:
+        converted = list(row)
+        for idx, col_expr, convs in meta.converters:
+            value = converted[idx]
+            for converter in convs:
+                value = converter(value, col_expr, db)
+            converted[idx] = value
+        values = converted
+    if _FETCH_ONE is not None:
+        return cast(RowT, cast(Any, model.from_db)(alias, meta.attnames, values, fetch_mode=_FETCH_ONE))
     return model.from_db(alias, meta.attnames, values)
 
 

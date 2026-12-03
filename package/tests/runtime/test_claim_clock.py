@@ -241,3 +241,100 @@ def test_claim_work_sql_saturates_counters_at_ceiling(with_eligibility):
     work.refresh_from_db()
     assert work.claim_generation == CLAIM_COUNTER_CEILING
     assert work.attempt_count == CLAIM_COUNTER_CEILING
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_empty_eligibility_misses_claim_and_revokes_queued_delivery(queued):
+    from due.django.runtime.coordination import accept_delivery
+
+    work = record()
+    gate = ExecutionEligibility(Q(pk__in=[]))
+    if queued:
+        claim = claim_work(PrimitiveWork, work.pk, queued=True, lease_duration=LEASE)
+        assert claim is not None
+        assert accept_delivery(PrimitiveWork, work.pk, claim.token, lease_duration=LEASE, eligibility=gate) is None
+    else:
+        assert claim_work(PrimitiveWork, work.pk, lease_duration=LEASE, eligibility=gate) is None
+    work.refresh_from_db()
+    assert work.state == DurableWorkState.READY
+
+
+def test_failed_hydration_does_not_spend_claim():
+    from unittest.mock import patch
+
+    work = record()
+
+    def reject_row(cls, alias, field_names, values, **kwargs):
+        raise ValueError("bad persisted payload")
+
+    with patch.object(PrimitiveWork, "from_db", classmethod(reject_row)):
+        with pytest.raises(ValueError, match="bad persisted payload"):
+            claim_work(PrimitiveWork, work.pk, lease_duration=LEASE)
+    work.refresh_from_db()
+    assert (work.state, work.attempt_count) == (DurableWorkState.READY, 0)
+
+
+def test_failed_post_init_listener_does_not_spend_claim():
+    from django.db.models.signals import post_init
+
+    work = record()
+
+    def reject_init(sender, instance, **kwargs):
+        raise ValueError("bad post_init")
+
+    post_init.connect(reject_init, sender=PrimitiveWork)
+    try:
+        with pytest.raises(ValueError, match="bad post_init"):
+            claim_work(PrimitiveWork, work.pk, lease_duration=LEASE)
+    finally:
+        post_init.disconnect(reject_init, sender=PrimitiveWork)
+    work.refresh_from_db()
+    assert (work.state, work.attempt_count) == (DurableWorkState.READY, 0)
+
+
+def test_custom_from_db_runs_through_django_for_locked_reads_and_renewals(monkeypatch):
+    from due.django.runtime.coordination import accept_delivery, locked_row
+
+    work = record()
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    original = PrimitiveWork.from_db
+
+    def track(cls, alias, field_names, values, **kwargs):
+        calls.append((alias, tuple(field_names)))
+        return original(alias, field_names, values, **kwargs)
+
+    monkeypatch.setattr(PrimitiveWork, "from_db", classmethod(track))
+    reserved = claim_work(PrimitiveWork, work.pk, queued=True, lease_duration=LEASE)
+    assert reserved is not None
+    accepted = accept_delivery(PrimitiveWork, work.pk, reserved.token, lease_duration=LEASE)
+    assert accepted is not None
+    with transaction.atomic():
+        assert locked_row(PrimitiveWork.objects, {"pk": work.pk}, subject="work") is not None
+        renewed = locked_row(PrimitiveWork.objects, {"pk": work.pk}, subject="work", renew_for=LEASE)
+        assert renewed is not None and renewed.pk == work.pk
+    assert len(calls) >= 4
+
+
+def test_django61_supplies_fetch_mode_to_its_model_hook(monkeypatch):
+    from typing import Any
+
+    from django import VERSION
+
+    from due.django.runtime.coordination import accept_delivery, locked_row
+
+    if VERSION < (6, 1):
+        pytest.skip("fetch_mode was introduced in Django 6.1")
+    work = record()
+    original: Any = PrimitiveWork.from_db
+
+    def load(cls, alias, field_names, values, *, fetch_mode):
+        return original(alias, field_names, values, fetch_mode=fetch_mode)
+
+    monkeypatch.setattr(PrimitiveWork, "from_db", classmethod(load))
+    reserved = claim_work(PrimitiveWork, work.pk, queued=True, lease_duration=LEASE)
+    assert reserved is not None
+    accepted = accept_delivery(PrimitiveWork, work.pk, reserved.token, lease_duration=LEASE)
+    assert accepted is not None
+    with transaction.atomic():
+        assert locked_row(PrimitiveWork.objects, {"pk": work.pk}, subject="work") is not None
+        assert locked_row(PrimitiveWork.objects, {"pk": work.pk}, subject="work", renew_for=LEASE) is not None

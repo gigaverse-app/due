@@ -293,16 +293,14 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
     ) -> ResultT | None:
         """Commit validated evidence; a bulk receipt may still leave members unknown."""
         require_autocommit()
-        validated = False
         fast_recorder = getattr(self.evidence_store, "_record_inline_fast", None)
         if (
             fast_recorder is not None
             and attempt.work_model == self.model._meta.label_lower
             and attempt.outcome == EffectAttemptOutcome.UNKNOWN
             and attempt.receipt is not None
+            and inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence")
         ):
-            self.validate_applied_effect_evidence(result)
-            validated = True
             fast = fast_recorder(attempt, result, complete=complete)
             if fast is not None:
                 return fast
@@ -312,8 +310,7 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
             locked = self._lock_evidence_attempt(attempt)
             if locked.outcome == EffectAttemptOutcome.NOT_APPLIED:
                 raise ValueError("applied receipt contradicts definite non-application")
-            if not validated:
-                self.validate_applied_effect_evidence(result)
+            self.validate_applied_effect_evidence(result)
             retained = self.evidence_store.record_applied(locked, result, complete=complete)
         return retained
 

@@ -14,6 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID, uuid4
 
+from django.core.exceptions import EmptyResultSet
 from django.db import DEFAULT_DB_ALIAS, connection, connections, models, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import Count, F, Min, Q, QuerySet
@@ -37,6 +38,7 @@ from due.django.runtime._sql import (
     accept_delivery_sql,
     claim_work_eligible_sql,
     claim_work_sql,
+    has_standard_model_loader,
     hydrate_row,
     locked_row_sql,
     model_sql_meta,
@@ -272,6 +274,9 @@ def locked_row[RowT: models.Model](
             f"WHERE {predicate} RETURNING {meta.columns_sql}"
         )
         params = [*clock_params, renew_for, *clock_params, *params]
+    if not has_standard_model_loader(model):
+        rows = list(manager.raw(sql, params, using=alias))
+        return rows[0] if rows else None
     with db.cursor() as cursor:
         # Identifiers come from cached model metadata; every value is a bound
         # parameter, and FOR UPDATE / UPDATE retains serialization with late writers.
@@ -484,7 +489,7 @@ def claim_work[WorkT: DurableWork](
     stalled worker from adopting a successor's fencing token. Synchronous
     callers' expected revision is checked here before any claim mutation.
     """
-    if can_combine_saves(model):
+    if can_combine_saves(model) and has_standard_model_loader(model):
         claimed = _claim_work_fast(
             model,
             work_id,
@@ -520,6 +525,15 @@ def claim_work[WorkT: DurableWork](
 
 
 _USE_FALLBACK = object()
+
+
+def _compile_eligible_candidate_sql(candidates: QuerySet[Any], alias: str) -> tuple[str, list[Any]] | None:
+    """Compile a 1-row eligible-pk subquery; returns None when the filter is statically empty."""
+    try:
+        sql, params = candidates.values_list("pk", flat=True)[:1].query.get_compiler(using=alias).as_sql()
+    except EmptyResultSet:
+        return None
+    return sql, list(params)
 
 
 def _claim_work_fast[WorkT: DurableWork](
@@ -562,9 +576,11 @@ def _claim_work_fast[WorkT: DurableWork](
         if expected_revision is not None:
             candidates = candidates.filter(desired_revision=expected_revision)
         candidates = eligibility.filter(candidates, now=claimed_at)
-        candidate_sql, candidate_params = (
-            candidates.values_list("pk", flat=True)[:1].query.get_compiler(using=alias).as_sql()
-        )
+        compiled = _compile_eligible_candidate_sql(candidates, alias)
+        if compiled is None:
+            record_work_operation(model._meta.label_lower, DurableWorkOperation.CLAIM_MISSED)
+            return None
+        candidate_sql, candidate_params = compiled
         sql = claim_work_eligible_sql(model, alias, candidate_sql, use_now)
         params = [*candidate_params, target_state, token]
         if use_now:
@@ -1495,7 +1511,7 @@ def accept_delivery[WorkT: DurableWork](
     eligibility: ExecutionEligibility | None = None,
 ) -> WorkClaim[WorkT] | None:
     """A duplicated broker message cannot start a second executor."""
-    if can_combine_saves(model):
+    if can_combine_saves(model) and has_standard_model_loader(model):
         accepted = _accept_delivery_fast(
             model,
             work_id,
@@ -1573,9 +1589,10 @@ def _accept_delivery_fast[WorkT: DurableWork](
         if expected_revision is not None:
             candidates = candidates.filter(desired_revision=expected_revision)
         candidates = eligibility.filter(candidates, now=accepted_at)
-        candidate_sql, candidate_params = (
-            candidates.values_list("pk", flat=True)[:1].query.get_compiler(using=alias).as_sql()
-        )
+        compiled = _compile_eligible_candidate_sql(candidates, alias)
+        if compiled is None:
+            return _USE_FALLBACK
+        candidate_sql, candidate_params = compiled
         sql = accept_delivery_eligible_sql(model, alias, candidate_sql, use_now)
         params = [*candidate_params]
         if use_now:
