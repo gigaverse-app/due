@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.3](https://github.com/gigaverse-app/due/compare/v0.14.2...v0.14.3) (2026-12-03)
+
+
+### Performance
+
+* **bulk:** unlock fused inline fast paths for custom-projection bulk operations ([#223](https://github.com/gigaverse-app/due/issues/223)) ([0c1ed61](https://github.com/gigaverse-app/due/commit/0c1ed6188874cb75c716fe5611f5978771a52b86))
+
 ## [0.14.2](https://github.com/gigaverse-app/due/compare/v0.14.1...v0.14.2) (2026-12-03)
 
 
