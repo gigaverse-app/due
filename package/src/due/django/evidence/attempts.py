@@ -260,18 +260,8 @@ def _record_effect_attempt_cte[WorkT: DurableWork](
         )
 
     lock_sql = lock_attempt_work_sql(model, alias, check_progress, renew=renew)
-    lock_params: list[Any]
-    if renew:
-        lock_params = [renew_for, claim.work_id, state, token, claim.desired_revision]
-        if check_progress:
-            lock_params.append(json.dumps(expected_progress))
-            lock_params.append(json.dumps(expected_keys))
-    else:
-        lock_params = []
-        if check_progress:
-            lock_params.append(json.dumps(expected_progress))
-            lock_params.append(json.dumps(expected_keys))
-        lock_params.extend((claim.work_id, state, token, claim.desired_revision))
+    lock_params: list[Any] = [renew_for] if renew else []
+    lock_params.extend((claim.work_id, state, token, claim.desired_revision))
 
     insert_sql = insert_checked_attempt_sql(alias, EffectAttempt._meta.db_table, key_field, evidence_mode)
     with transaction.atomic():
@@ -280,10 +270,13 @@ def _record_effect_attempt_cte[WorkT: DurableWork](
             locked = cursor.fetchone()
             if locked is None:
                 raise WorkOwnershipLost("provider attempt requires the captured current claim")
-            lease_expires_at, progress_ok = locked
-            if not progress_ok:
-                transaction.set_rollback(True)
-                return None
+            lease_expires_at = locked[0]
+            if check_progress:
+                row_progress = json.loads(locked[1]) if isinstance(locked[1], str) else locked[1]
+                row_keys = json.loads(locked[2]) if isinstance(locked[2], str) else locked[2]
+                if row_progress != expected_progress or row_keys != expected_keys:
+                    transaction.set_rollback(True)
+                    return None
             if lease_expires_at is None:
                 raise WorkOwnershipLost("provider attempt requires the captured current claim")
             cursor.execute(

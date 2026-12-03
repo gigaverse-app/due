@@ -348,16 +348,13 @@ def record_attempt_cte_sql(
 
 @cache
 def lock_attempt_work_sql(model: type[models.Model], alias: str, check_progress: bool, renew: bool = False) -> str:
-    """Lock the fenced work row (optionally renewing its lease) and return lease_expires_at and progress match."""
+    """Lock the fenced work row (optionally renewing its lease) and return lease_expires_at and optional bulk state."""
     meta = model_sql_meta(model, alias)
     c = meta.quoted_columns_by_name
     if check_progress:
-        return_cols = (
-            f"{c['lease_expires_at']}, "
-            f"({c['bulk_progress']} = %s::jsonb AND {c['bulk_keys']} = %s::jsonb) AS progress_ok"
-        )
+        return_cols = f"{c['lease_expires_at']}, {c['bulk_progress']}, {c['bulk_keys']}"
     else:
-        return_cols = f"{c['lease_expires_at']}, TRUE AS progress_ok"
+        return_cols = f"{c['lease_expires_at']}"
     if renew:
         return (
             f"UPDATE {meta.table} SET "
