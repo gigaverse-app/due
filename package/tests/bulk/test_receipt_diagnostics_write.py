@@ -30,8 +30,8 @@ def test_diagnostics_commit_with_the_canonical_result_in_one_update(composed_inl
     assert attempt.receipt is not None
     assert attempt.receipt["diagnostics"] == diagnostics
     writes = [q["sql"] for q in queries if f'UPDATE "{EffectAttempt._meta.db_table}"' in q["sql"]]
-    # Canonical receipt/outcome (including diagnostics) and cleared settlement markers commit in one update.
-    assert len(writes) == 1
+    # Canonical receipt/outcome (including diagnostics), then settlement marker folded into completion.
+    assert len(writes) == 2
     assert '"diagnostics"' in writes[0] and '"result"' in writes[0]
 
 

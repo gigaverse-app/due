@@ -4,15 +4,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from django.db import close_old_connections, connection, models, transaction
+from django.db import close_old_connections, connection, connections, models, transaction
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
 from due.bulk import BulkOutcome, BulkOutcomeState, BulkResult
-from due.django.capabilities.bulk import BulkRetryNeeded
+from due.django.capabilities.bulk import BulkRetryNeeded, DurableBulkExternalOperation
 from due.django.evidence.attempts import attempts_for
 from due.django.identities import attempt_key_field
 from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutcome
@@ -21,14 +22,24 @@ from due.django.testing import make_due
 from due.errors import EffectOutcomeUnknownError
 from tests.harness.bulk import result
 from tests.harness.primitive import isolated_primitive_fixture as isolated_primitive_fixture
-from tests.harness.self_work import SendChunk
+from tests.harness.self_work import ComposedInlineSendChunk, SendChunk
 from tests.harness.self_work import composed_inline_chunk_environment as composed_inline_chunk_environment
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
+class FusedInlineSendChunk(ComposedInlineSendChunk):
+    """Inline composed bulk operation using the default bulk_progress-only projection (Phase A + Phase B)."""
+
+    progress_updates = DurableBulkExternalOperation.progress_updates  # pyrefly: ignore[bad-override]
+
+
+def _fused_operation(parent: SendChunk, cls: type[SendChunk] = FusedInlineSendChunk) -> SendChunk:
+    return cls.for_work(work=parent.model, input_fields=parent.input_fields, policy=parent.policy)
+
+
 def test_fused_happy_path_runs_in_two_commits_for_claim_and_delivery(composed_inline_chunk):
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
 
@@ -38,13 +49,13 @@ def test_fused_happy_path_runs_in_two_commits_for_claim_and_delivery(composed_in
     sqls = [q["sql"] for q in queries]
     statements = [sql for sql in sqls if not sql.startswith(("BEGIN", "COMMIT", "SAVEPOINT", "RELEASE"))]
     # Phase A: 2 statements in 1 transaction (claim/lock, then fresh-snapshot checked insert).
-    # Phase B: 1 autocommit CTE (lock work + APPLIED receipt + SUCCEEDED settlement).
+    # Phase B: 1 autocommit CTE (lock work + lock attempt + SUCCEEDED settlement + APPLIED receipt).
     assert len(statements) == 3, sqls
     assert sum(sql == "COMMIT" for sql in sqls) == 1, sqls
     work.refresh_from_db()
     attempt = attempts_for(work).get()
     assert work.state == DurableWorkState.SUCCEEDED
-    assert work.delivered == ["a", "b"] and work.product_status == "a,b"
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
     assert attempt.outcome == EffectAttemptOutcome.APPLIED
     assert not attempt.repair_pending and not attempt.receipt_pending
 
@@ -69,14 +80,14 @@ def test_fused_happy_path_runs_in_two_commits_for_claim_and_delivery(composed_in
     queued.refresh_from_db()
     queued_attempt = attempts_for(queued).get()
     assert queued.state == DurableWorkState.SUCCEEDED
-    assert queued.delivered == ["c", "d"] and queued.product_status == "c,d"
+    assert [item["key"] for item in queued.bulk_progress] == ["c", "d"]
     assert queued_attempt.outcome == EffectAttemptOutcome.APPLIED
     assert not queued_attempt.repair_pending and not queued_attempt.receipt_pending
 
 
 def test_phase_a_waiting_claim_sees_attempt_committed_by_lock_holder(composed_inline_chunk):
     """A Phase A claim waiting on the work row lock must see an UNKNOWN attempt committed by the lock holder."""
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
     ready = Event()
@@ -142,18 +153,18 @@ def test_fused_phases_use_primary_write_routing(composed_inline_chunk):
         def db_for_write(self, model, **hints):
             return "default"
 
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
     with override_settings(DATABASE_ROUTERS=[RejectReplicaRead()]):
         assert operation.attempt_execution(work.pk)
     work.refresh_from_db()
     assert work.state == DurableWorkState.SUCCEEDED
-    assert work.delivered == ["a", "b"]
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
 
 
 def test_fused_phase_b_fence_loss_keeps_durable_receipt_for_recovery_without_resend(composed_inline_chunk, monkeypatch):
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
     send = SendChunk.send_batch
@@ -171,7 +182,7 @@ def test_fused_phase_b_fence_loss_keeps_durable_receipt_for_recovery_without_res
     attempt = attempts_for(work).get()
     assert work.state == DurableWorkState.CLAIMED
     assert work.fencing_token == replacement_token
-    assert work.delivered == []
+    assert work.bulk_progress == []
     assert attempt.outcome == EffectAttemptOutcome.APPLIED
     assert attempt.repair_pending and attempt.receipt_pending
     assert len(SendChunk.calls) == 1
@@ -181,7 +192,7 @@ def test_fused_phase_b_fence_loss_keeps_durable_receipt_for_recovery_without_res
     work.refresh_from_db()
     attempt.refresh_from_db()
     assert work.state == DurableWorkState.SUCCEEDED
-    assert work.delivered == ["a", "b"] and work.product_status == "a,b"
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
     assert not attempt.repair_pending and not attempt.receipt_pending
     assert len(SendChunk.calls) == 1
 
@@ -189,7 +200,7 @@ def test_fused_phase_b_fence_loss_keeps_durable_receipt_for_recovery_without_res
 def test_fused_phase_b_falls_back_cleanly_when_diagnostics_mutate_receipt_concurrently(
     composed_inline_chunk, monkeypatch
 ):
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
     send = SendChunk.send_batch
@@ -204,32 +215,53 @@ def test_fused_phase_b_falls_back_cleanly_when_diagnostics_mutate_receipt_concur
     work.refresh_from_db()
     attempt = attempts_for(work).get()
     assert work.state == DurableWorkState.SUCCEEDED
-    assert work.delivered == ["a", "b"]
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
     assert attempt.receipt is not None
     assert attempt.receipt["diagnostics"] == {"trace": "sideband"}
     assert not attempt.repair_pending and not attempt.receipt_pending
     assert len(SendChunk.calls) == 1
 
 
-def test_fused_phase_b_commits_receipt_before_propagating_progress_updates_error(composed_inline_chunk, monkeypatch):
-    operation = composed_inline_chunk
+def test_custom_progress_updates_commits_receipt_before_executing_projection(composed_inline_chunk):
+    """Application-supplied progress_updates runs only after the receipt commits independently."""
+    observed_from_other_session: list[tuple[str, bool, bool, int]] = []
+
+    class ObserveCommittedReceipt(ComposedInlineSendChunk):
+        def progress_updates(self, work, progress):
+            def inspect_receipt():
+                try:
+                    attempt = attempts_for(work).get()
+                    assert attempt.receipt is not None
+                    observed_from_other_session.append(
+                        (
+                            attempt.outcome,
+                            attempt.repair_pending,
+                            attempt.receipt_pending,
+                            len(attempt.receipt["result"]),
+                        )
+                    )
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(inspect_receipt).result(timeout=5)
+            raise RuntimeError("projection boom")
+
+    operation = _fused_operation(composed_inline_chunk, ObserveCommittedReceipt)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
 
-    def broken_projection(self, current, progress):
-        raise RuntimeError("projection boom")
+    with pytest.raises(RuntimeError, match="projection boom"):
+        operation.attempt_execution(work.pk)
 
-    with monkeypatch.context() as fault:
-        fault.setattr(type(operation), "progress_updates", broken_projection)
-        with pytest.raises(RuntimeError, match="projection boom"):
-            operation.attempt_execution(work.pk)
-
+    # Another session saw the committed APPLIED receipt BEFORE progress_updates raised or exited.
+    assert observed_from_other_session == [(EffectAttemptOutcome.APPLIED, True, True, 2)]
     attempt = attempts_for(work).get()
     assert attempt.outcome == EffectAttemptOutcome.APPLIED
     assert attempt.repair_pending and attempt.receipt_pending
     assert len(SendChunk.calls) == 1
 
-    operation.recover()
+    composed_inline_chunk.recover()
     work.refresh_from_db()
     attempt.refresh_from_db()
     assert work.state == DurableWorkState.SUCCEEDED
@@ -238,8 +270,33 @@ def test_fused_phase_b_commits_receipt_before_propagating_progress_updates_error
     assert len(SendChunk.calls) == 1
 
 
+def test_custom_progress_updates_reads_current_fields_under_lock(composed_inline_chunk):
+    """Concurrent application updates made during provider I/O are visible to progress_updates."""
+
+    class UpdateStatus(ComposedInlineSendChunk):
+        def send_batch(self, work, batch, payload):
+            def update():
+                try:
+                    self.model.objects.filter(pk=work.pk).update(product_status="edited")
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(update).result(timeout=5)
+            return super().send_batch(work, batch, payload)
+
+        def progress_updates(self, work, progress) -> dict[str, object]:
+            return {"product_status": f"{work.product_status}/done"}
+
+    operation = _fused_operation(composed_inline_chunk, UpdateStatus)
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"], product_status="initial")
+    assert operation.attempt_execution(work.pk)
+    work.refresh_from_db()
+    assert work.product_status == "edited/done"
+
+
 def test_fused_phase_b_db_error_still_commits_receipt_independently(composed_inline_chunk):
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     make_due(work)
     constraint = models.CheckConstraint(
@@ -263,13 +320,91 @@ def test_fused_phase_b_db_error_still_commits_receipt_independently(composed_inl
     work.refresh_from_db()
     attempt = attempts_for(work).get()
     assert work.state == DurableWorkState.SUCCEEDED
-    assert work.delivered == ["a", "b"]
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
     assert not attempt.repair_pending and not attempt.receipt_pending
     assert len(SendChunk.calls) == 1
 
 
+@pytest.mark.parametrize("cls", [FusedInlineSendChunk, ComposedInlineSendChunk])
+def test_suppressed_settlement_remains_repairable(composed_inline_chunk, cls):
+    """A BEFORE UPDATE trigger returning NULL leaves the receipt APPLIED and repairable."""
+    operation = _fused_operation(composed_inline_chunk, cls)
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
+    table = connection.ops.quote_name(operation.model._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            CREATE FUNCTION pg_temp.skip_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN IF NEW.state = 'succeeded' THEN RETURN NULL; END IF; RETURN NEW; END $$
+            """
+        )
+        cursor.execute(
+            f"CREATE TRIGGER skip_success BEFORE UPDATE ON {table} "
+            f"FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_completion()"
+        )
+    try:
+        with pytest.raises(RuntimeError, match="completion disappeared"):
+            operation.attempt_execution(work.pk)
+        work.refresh_from_db()
+        assert work.state != DurableWorkState.SUCCEEDED
+        attempt = attempts_for(work).get()
+        assert (attempt.outcome, attempt.repair_pending, attempt.receipt_pending) == (
+            EffectAttemptOutcome.APPLIED,
+            True,
+            True,
+        )
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(f"DROP TRIGGER skip_success ON {table}")
+            cursor.execute("DROP FUNCTION pg_temp.skip_completion()")
+
+
+def test_phase_a_respects_custom_pending_keys(composed_inline_chunk):
+    class OnePerCall(FusedInlineSendChunk):
+        def pending_keys(self, work):
+            return super().pending_keys(work)[:1]
+
+    operation = _fused_operation(composed_inline_chunk, OnePerCall)
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
+    with pytest.raises(BulkRetryNeeded):
+        operation.attempt_execution(work.pk)
+    assert SendChunk.calls == [(work.pk, ("a",))]
+    attempt = attempts_for(work).get()
+    assert attempt.receipt is not None
+    assert attempt.receipt["members"] == ["a"]
+
+
+def test_phase_a_exhausted_budget_leaves_zero_attempts(composed_inline_chunk, monkeypatch):
+    operation = _fused_operation(composed_inline_chunk)
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
+    clock = iter((0.0, 10_000_000.0))
+    monkeypatch.setattr("due.bulk.time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(BulkRetryNeeded):
+        operation.attempt_execution(work.pk)
+    assert SendChunk.calls == []
+    assert list(attempts_for(work).values_list("outcome", flat=True)) == []
+
+
+def test_validation_error_is_final_and_not_retried(composed_inline_chunk):
+    calls: list[object] = []
+
+    class CheckOnce(FusedInlineSendChunk):
+        def validate_applied_effect_evidence(self, result):
+            calls.append(result)
+            if len(calls) == 1:
+                raise ValueError("domain check failed")
+
+    operation = _fused_operation(composed_inline_chunk, CheckOnce)
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
+    with pytest.raises(EffectOutcomeUnknownError) as exc_info:
+        operation.attempt_execution(work.pk)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert len(calls) == 1
+    assert attempts_for(work).get().outcome == EffectAttemptOutcome.UNKNOWN
+
+
 def test_fused_phase_b_skips_when_items_are_retryable_and_completes_on_retry(composed_inline_chunk):
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     SendChunk.script.extend(
         [
             BulkResult(
@@ -289,7 +424,7 @@ def test_fused_phase_b_skips_when_items_are_retryable_and_completes_on_retry(com
         operation.attempt_execution(work.pk)
     work.refresh_from_db()
     assert work.state == DurableWorkState.RETRYABLE
-    assert work.delivered == ["a"]
+    assert [item["key"] for item in work.bulk_progress if item["state"] == "complete"] == ["a"]
     assert SendChunk.calls == [(work.pk, ("a", "b"))]
 
     # Round 2 sends only "b" (non-empty bulk_progress skips Phase A inline shortcut) and finishes cleanly.
@@ -297,12 +432,12 @@ def test_fused_phase_b_skips_when_items_are_retryable_and_completes_on_retry(com
     assert operation.attempt_execution(work.pk)
     work.refresh_from_db()
     assert work.state == DurableWorkState.SUCCEEDED
-    assert work.delivered == ["a", "b"] and work.product_status == "a,b"
+    assert [item["key"] for item in work.bulk_progress] == ["a", "b"]
     assert SendChunk.calls == [(work.pk, ("a", "b")), (work.pk, ("b",))]
 
 
 def test_non_noop_finalize_batch_opts_out_of_phase_b_and_runs_under_fence(composed_inline_chunk, monkeypatch):
-    operation = composed_inline_chunk
+    operation = _fused_operation(composed_inline_chunk)
     observed: list[tuple[object, list[str]]] = []
 
     def real_finalize_batch(self, current, batch_result):

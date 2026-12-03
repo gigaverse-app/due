@@ -324,10 +324,22 @@ def finalize_under_fence[WorkT: DurableWork, ResultT](work: WorkT, finalize: Cal
 
 @dataclass(frozen=True, slots=True)
 class _ClaimAttemptSpec:
-    """Static parameters enabling a single-statement claim/accept + initial attempt CTE."""
+    """Static parameters enabling a 2-statement single-tx claim/accept + initial attempt."""
 
     evidence_mode: EvidenceMode
     inline_bulk: bool
+    wall_clock_budget: timedelta | None = None
+    max_rounds: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _PreRecordedClaim:
+    """Phase A attempt and first-round budget admission state handed to the handler."""
+
+    attempt: EffectAttempt | None = None
+    started_monotonic: float | None = None
+    first_round_budget_checked: bool = False
+    first_round_budget_exhausted: bool = False
 
 
 @dataclass(slots=True)
@@ -341,6 +353,9 @@ class _SuccessHandoff[WorkT: DurableWork]:
     result: object = None
     prepare: Callable[[WorkT], _PreparedWorkUpdates | None] | None = None
     pre_recorded_attempt: EffectAttempt | None = None
+    started_monotonic: float | None = None
+    first_round_budget_checked: bool = False
+    first_round_budget_exhausted: bool = False
     allow_fused_completion: bool = False
     completed: bool = False
 
@@ -1642,7 +1657,7 @@ def _claim_with_attempt[WorkT: DurableWork](
     lease_duration: timedelta,
     expected_revision: int | None,
     eligibility: ExecutionEligibility | None,
-) -> tuple[WorkClaim[WorkT] | None, EffectAttempt | None] | object:
+) -> tuple[WorkClaim[WorkT] | None, _PreRecordedClaim] | object:
     alias = write_db_alias(model)
     use_now, _ = _resolve_statement_clock(database_now)
     if (
@@ -1650,7 +1665,9 @@ def _claim_with_attempt[WorkT: DurableWork](
         or _read_database_clock is not _default_read_database_clock
         or eligibility is not None
         or model.work_owner_field is not None
+        or spec.max_rounds <= 0
         or not can_combine_saves(model)
+        or not has_standard_model_loader(model)
         or not can_combine_saves(EffectAttempt)
         or alias != DEFAULT_DB_ALIAS
         or write_db_alias(EffectAttempt) != DEFAULT_DB_ALIAS
@@ -1671,6 +1688,9 @@ def _claim_with_attempt[WorkT: DurableWork](
 
     insert_sql = insert_checked_attempt_sql(alias, EffectAttempt._meta.db_table, key_field, spec.evidence_mode)
     attempt: EffectAttempt | None = None
+    started_monotonic: float | None = None
+    first_round_budget_checked = False
+    first_round_budget_exhausted = False
     with transaction.atomic(using=alias):
         with db.cursor() as cursor:
             # Statement 1 acquires the work row lock and claims/accepts the row.
@@ -1679,7 +1699,7 @@ def _claim_with_attempt[WorkT: DurableWork](
             if row is None:
                 if not accept:
                     record_work_operation(work_model_label, DurableWorkOperation.CLAIM_MISSED)
-                return None, None
+                return None, _PreRecordedClaim()
             work = hydrate_row(model, db, row, alias)
             assert work.fencing_token is not None
             claim = WorkClaim(work, work.fencing_token, work.claim_generation, work.desired_revision)
@@ -1697,6 +1717,18 @@ def _claim_with_attempt[WorkT: DurableWork](
                 )
                 if can_insert:
                     receipt = {"members": list(raw_keys), "result": []}
+
+            if can_insert and spec.wall_clock_budget is not None:
+                # Complete first-round wall-clock admission BEFORE inserting provider-entry
+                # evidence so an already-exhausted budget never creates a phantom UNKNOWN attempt.
+                from due import bulk as due_bulk
+
+                started_monotonic = due_bulk.time.monotonic()
+                if timedelta(seconds=due_bulk.time.monotonic() - started_monotonic) > spec.wall_clock_budget:
+                    first_round_budget_exhausted = True
+                    can_insert = False
+                else:
+                    first_round_budget_checked = True
 
             if can_insert:
                 # Statement 2 runs after Statement 1 holds the work lock, so PostgreSQL
@@ -1740,7 +1772,12 @@ def _claim_with_attempt[WorkT: DurableWork](
                     )
     if not accept:
         record_work_operation(work_model_label, DurableWorkOperation.CLAIMED)
-    return claim, attempt
+    return claim, _PreRecordedClaim(
+        attempt=attempt,
+        started_monotonic=started_monotonic,
+        first_round_budget_checked=first_round_budget_checked,
+        first_round_budget_exhausted=first_round_budget_exhausted,
+    )
 
 
 def run_work[WorkT: DurableWork, ResultT](
@@ -1800,7 +1837,7 @@ def run_work[WorkT: DurableWork, ResultT](
         )
         if fused is not None:
             return fused
-    pre_recorded_attempt: EffectAttempt | None = None
+    pre_recorded: _PreRecordedClaim | None = None
     claim: WorkClaim[WorkT] | None
     if _claim_attempt is not None and not database_only:
         fast = _claim_with_attempt(
@@ -1813,7 +1850,7 @@ def run_work[WorkT: DurableWork, ResultT](
             eligibility=eligibility,
         )
         if isinstance(fast, tuple):
-            claim, pre_recorded_attempt = fast
+            claim, pre_recorded = fast
         else:
             claim = (
                 claim_work(
@@ -1855,7 +1892,7 @@ def run_work[WorkT: DurableWork, ResultT](
     if claim is None:
         return False
     with current_universe_scope(claim.work.work_universe()), execution_external_services():
-        return _execute_claim(claim, pre_recorded_attempt=pre_recorded_attempt, **options)
+        return _execute_claim(claim, pre_recorded=pre_recorded, **options)
 
 
 class _NotFused(Exception):
@@ -1955,12 +1992,16 @@ def _execute_claim[WorkT: DurableWork, ResultT](
     failure: _FailurePolicy[WorkT],
     database_only: bool,
     completion: Callable[[_WorkCompletion[WorkT]], bool] | None = None,
-    pre_recorded_attempt: EffectAttempt | None = None,
+    pre_recorded: _PreRecordedClaim | None = None,
 ) -> bool:
     model = claim.model
     context = WorkExecutionContext(claim=claim, lease_duration=lease_duration)
     fused = claim.uncommitted is not None
-    context._success.pre_recorded_attempt = pre_recorded_attempt
+    if pre_recorded is not None:
+        context._success.pre_recorded_attempt = pre_recorded.attempt
+        context._success.started_monotonic = pre_recorded.started_monotonic
+        context._success.first_round_budget_checked = pre_recorded.first_round_budget_checked
+        context._success.first_round_budget_exhausted = pre_recorded.first_round_budget_exhausted
     context._success.allow_fused_completion = completion is None and not database_only and not fused
     try:
         # Database callbacks and their settlement share one commit. Acquire the

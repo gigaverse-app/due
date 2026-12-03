@@ -88,11 +88,12 @@ costs:
     select clock_timestamp(): 3
 - contract: 'composed_inline_chunk_self_test: one delivery'
   statements:
-    begin: 1
-    commit: 1
+    begin: 2
+    commit: 2
     insert due_effectattempt: 1
+    lock tests_composedinlinechunk: 1
     update due_effectattempt: 1
-    update tests_composedinlinechunk: 1
+    update tests_composedinlinechunk: 2
 - contract: 'composed_inline_chunk_self_test: per owed row'
   statements:
     update tests_composedinlinechunk: 1

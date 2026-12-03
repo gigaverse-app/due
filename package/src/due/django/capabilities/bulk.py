@@ -22,7 +22,7 @@ from typing import Any, ClassVar, cast, final
 from uuid import UUID
 
 from django.contrib.postgres.fields import ArrayField
-from django.db import DEFAULT_DB_ALIAS, connection, models, transaction
+from django.db import DEFAULT_DB_ALIAS, DatabaseError, connection, models, transaction
 from django.db.models import F, Func, OuterRef, Q, QuerySet, Subquery, Value
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -645,9 +645,16 @@ class DurableBulkExternalOperation[
                 "_initial_effect_receipt",
                 "_crossing_members",
                 "_record_crossing",
+                "pending_keys",
+                "_progress",
             )
         ):
-            return _ClaimAttemptSpec(evidence_mode="bulk", inline_bulk=True)
+            return _ClaimAttemptSpec(
+                evidence_mode="bulk",
+                inline_bulk=True,
+                wall_clock_budget=self.bulk_policy.wall_clock_budget,
+                max_rounds=self.bulk_policy.max_rounds,
+            )
         return None
 
     def _record_crossing(
@@ -947,13 +954,19 @@ class DurableBulkExternalOperation[
         def exhausted(reason: RetryLimit) -> None:
             raise BulkRetryNeeded(reason.value)
 
-        run_bulk(
-            step=step,
-            ready=lambda: bool(self.pending_keys(work)),
-            resume=lambda: renew_work(context.claim, lease_duration=context.lease_duration),
-            exhausted=exhausted,
-            policy=self.bulk_policy,
-        )
+        if context._success.first_round_budget_exhausted:
+            if self.pending_keys(work):
+                exhausted(RetryLimit.ELAPSED)
+        else:
+            run_bulk(
+                step=step,
+                ready=lambda: bool(self.pending_keys(work)),
+                resume=lambda: renew_work(context.claim, lease_duration=context.lease_duration),
+                exhausted=exhausted,
+                policy=self.bulk_policy,
+                _started_monotonic=context._success.started_monotonic,
+                _first_round_budget_checked=context._success.first_round_budget_checked,
+            )
         if continuation is not None:
             return continuation
         if last is None:
@@ -987,7 +1000,12 @@ class DurableBulkExternalOperation[
                 raw_result = self._invoke_provider_crossing(crossing, perform, work)
 
         if fuse_completion:
-            settled_complete, recorded = self._try_fused_inline_completion(work, context.claim, crossing, raw_result)
+            try:
+                settled_complete, recorded = self._try_fused_inline_completion(
+                    work, context.claim, crossing, raw_result
+                )
+            except Exception as error:
+                raise EffectOutcomeUnknownError("provider receipt was not committed") from error
             if settled_complete:
                 return crossing, recorded, True
             if recorded is not None:
@@ -1008,11 +1026,16 @@ class DurableBulkExternalOperation[
             and can_combine_saves(EffectAttempt)
             and write_db_alias(self.model) == DEFAULT_DB_ALIAS
             and write_db_alias(EffectAttempt) == DEFAULT_DB_ALIAS
+            and inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence")
             and inherits_unchanged(
                 type(self),
                 DurableBulkExternalOperation,
                 "apply",
                 "record_applied_effect_evidence",
+                "progress_updates",
+                "_progress",
+                "_prepare_progress",
+                "_record_progress",
                 "_prepare_success",
                 "finalize_applied",
                 "_finalize_applied",
@@ -1031,7 +1054,7 @@ class DurableBulkExternalOperation[
 
         Returns ``(settled_complete, recorded)``:
         - ``(True, retained)``: both receipt and work settlement committed.
-        - ``(False, retained)``: receipt committed with repair_pending=True (fence lost).
+        - ``(False, retained)``: receipt committed with repair_pending=True (fence lost or work update suppressed).
         - ``(False, None)``: nothing committed; caller must fall back to ordinary receipt recording.
         """
         if (
@@ -1043,11 +1066,7 @@ class DurableBulkExternalOperation[
         use_now, _ = _resolve_statement_clock(database_now)
         if not use_now:
             return False, None
-        try:
-            self.validate_applied_effect_evidence(result)
-            prepared_inline = self.evidence_store._prepare_inline_fast(attempt, result)
-        except Exception:
-            return False, None
+        prepared_inline = self.evidence_store._prepare_inline_fast(attempt, result)
         if prepared_inline is None:
             return False, None
         retained, encoded_items, new_receipt, old_receipt_json = prepared_inline
@@ -1060,7 +1079,6 @@ class DurableBulkExternalOperation[
                 item.state is not BulkOutcomeState.COMPLETE for item in retained.items
             ):
                 return False, None
-            predicted = BulkResult.model_construct(_fields_set={"items"}, items=retained.items, diagnostics=None)
             encoded_progress = encoded_items
         else:
             predicted = advance_progress(work.bulk_keys, self._progress(work), retained)
@@ -1068,36 +1086,15 @@ class DurableBulkExternalOperation[
                 return False, None
             encoded_progress = self.progress_adapter.dump_python(predicted, mode="json")["items"]
 
-        # Compute and validate progress_updates before executing the CTE.
-        # If user code raises here, commit the receipt first so acceptance is never lost.
-        try:
-            work.bulk_progress = encoded_progress
-            updates = dict(self.progress_updates(work, predicted))
-            if updates:
-                assert self.input_fields is not None
-                allowed = _allowed_progress_fields(type(work), self.input_fields)
-                if invalid := updates.keys() - allowed:
-                    raise ValueError(f"progress_updates must name application progress fields: {sorted(invalid)}")
-        except Exception:
-            work.bulk_progress = old_progress
-            try:
-                self.record_applied_effect_evidence(attempt, result)
-            except Exception as commit_error:
-                raise EffectOutcomeUnknownError("provider receipt was not committed") from commit_error
-            raise
-        finally:
-            work.bulk_progress = old_progress
-
         key_field = "work_id" if attempt.work_id is not None else "work_uuid"
         work_identity = attempt.work_id if key_field == "work_id" else attempt.work_uuid
         try:
-            cte_outcome = execute_fused_inline_bulk_completion(
+            completed_at, updated_at, recorded_id = execute_fused_inline_bulk_completion(
                 work,
                 claim_token=claim.token,
                 desired_revision=claim.desired_revision,
                 old_progress_json=json.dumps(old_progress),
                 new_progress_json=json.dumps(encoded_progress),
-                extra_updates=updates,
                 attempt_id=attempt.pk,
                 attempt_table=EffectAttempt._meta.db_table,
                 work_model_label=attempt.work_model,
@@ -1106,13 +1103,10 @@ class DurableBulkExternalOperation[
                 old_receipt_json=old_receipt_json,
                 new_receipt_json=json.dumps(new_receipt),
             )
-        except Exception:
-            # If a work-row column constraint or DB error rolled back the CTE, fall back
+        except DatabaseError:
+            # If a work-row column constraint or DB trigger rolled back the CTE, fall back
             # so the provider receipt still commits independently.
             return False, None
-        if cte_outcome is None:
-            return False, None
-        completed_at, updated_at, recorded_id = cte_outcome
         if recorded_id is None:
             return False, None
         attempt.outcome = EffectAttemptOutcome.APPLIED
@@ -1127,8 +1121,6 @@ class DurableBulkExternalOperation[
             work.last_error_code = ""
             work.updated_at = cast(datetime, updated_at)
             work.bulk_progress = encoded_progress
-            for name, value in updates.items():
-                setattr(work, name, value)
             pin_work_beneficiary(work)
             record_work_operation(self.model._meta.label_lower, DurableWorkOperation.SUCCEEDED)
             return True, retained

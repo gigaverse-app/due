@@ -152,6 +152,8 @@ def run_bulk(
     now: Callable[[], datetime] | None = None,
     sleep: Callable[[float], None] = time_sleep,
     random_fraction: Callable[[], float] = random.random,
+    _started_monotonic: float | None = None,
+    _first_round_budget_checked: bool = False,
 ) -> None:
     """Run bounded rounds on one claim, never a per-item provider call.
 
@@ -167,7 +169,7 @@ def run_bulk(
     it. This timer never grants ownership or sets persisted deadlines.
     """
     if now is None:
-        started = time.monotonic()
+        started = time.monotonic() if _started_monotonic is None else _started_monotonic
 
         def elapsed() -> timedelta:
             return timedelta(seconds=time.monotonic() - started)
@@ -178,10 +180,10 @@ def run_bulk(
             return now() - started_at
 
     retries = 0
-    for _ in range(policy.max_rounds):
+    for round_index in range(policy.max_rounds):
         if not ready():
             return
-        if elapsed() > policy.wall_clock_budget:
+        if not (round_index == 0 and _first_round_budget_checked) and elapsed() > policy.wall_clock_budget:
             exhausted(RetryLimit.ELAPSED)
             return
         result = step()
