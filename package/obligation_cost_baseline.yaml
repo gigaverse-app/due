@@ -93,7 +93,7 @@ costs:
     insert due_effectattempt: 1
     lock tests_composedinlinechunk: 1
     update due_effectattempt: 1
-    update tests_composedinlinechunk: 3
+    update tests_composedinlinechunk: 2
 - contract: 'composed_inline_chunk_self_test: per owed row'
   statements:
     update tests_composedinlinechunk: 1
@@ -112,7 +112,7 @@ costs:
     lock due_effectattempt: 1
     lock tests_inlinechunk: 1
     update due_effectattempt: 2
-    update tests_inlinechunk: 4
+    update tests_inlinechunk: 3
 - contract: 'inline_chunk_self_test: per owed row'
   statements:
     update tests_inlinechunk: 1

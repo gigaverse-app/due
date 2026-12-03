@@ -536,3 +536,114 @@ def save_single_completion(
     work_row.completed_at = persisted[0]
     work_row.updated_at = persisted[1]
     return True
+
+
+@cache
+def fused_inline_bulk_complete_sql(
+    model: type[models.Model],
+    alias: str,
+    attempt_table: str,
+    key_column: str,
+) -> str:
+    """Single-statement CTE: lock work and attempt, settle work, then record APPLIED inline receipt.
+
+    Acquires locks in Due's standard ``work -> attempt`` order to remain deadlock-free with
+    recovery and concurrent late-receipt writers. ``settled`` executes before ``recorded`` so
+    ``receipt_pending`` and ``repair_pending`` are cleared ONLY when PostgreSQL actually updated
+    and returned the work row (preserving repairable evidence if the fence was lost or a
+    ``BEFORE UPDATE`` trigger suppressed the work write by returning ``NULL``). If a concurrent
+    writer already mutated the attempt receipt, ``locked_attempt`` is empty so neither ``settled``
+    nor ``recorded`` touches any row and the caller falls back to the locked merge path.
+    """
+    meta = model_sql_meta(model, alias)
+    db = connections[alias]
+    quote = db.ops.quote_name
+    c = meta.quoted_columns_by_name
+    ea_table = quote(attempt_table)
+    ea_key = quote(key_column)
+    return (
+        f"WITH locked_work AS MATERIALIZED ("
+        f"SELECT {meta.pk_column} FROM {meta.table} "
+        f"WHERE {meta.pk_column} = %s "
+        f"AND {c['state']} = '{DurableWorkState.CLAIMED.value}' "
+        f"AND {c['fencing_token']} = %s "
+        f"AND {c['desired_revision']} = %s "
+        f"AND {c['bulk_progress']} = %s::jsonb "
+        f"FOR UPDATE), "
+        f"locked_attempt AS MATERIALIZED ("
+        f'SELECT "id" FROM {ea_table} '
+        f'WHERE "id" = %s AND "work_model" = %s AND {ea_key} = %s '
+        f'AND "desired_revision" = %s AND "claim_token" = %s '
+        f"AND \"outcome\" = '{EffectAttemptOutcome.UNKNOWN.value}' "
+        f'AND "receipt" = %s::jsonb '
+        f"FOR UPDATE), "
+        f"settled AS MATERIALIZED ("
+        f"UPDATE {meta.table} SET "
+        f"{c['state']} = '{DurableWorkState.SUCCEEDED.value}', "
+        f"{c['applied_revision']} = %s, "
+        f"{c['lease_expires_at']} = NULL, "
+        f"{c['completed_at']} = STATEMENT_TIMESTAMP(), "
+        f"{c['last_error_code']} = '', "
+        f"{c['updated_at']} = STATEMENT_TIMESTAMP(), "
+        f"{c['bulk_progress']} = %s::jsonb "
+        f"WHERE {meta.pk_column} IN (SELECT {meta.pk_column} FROM locked_work) "
+        f"AND EXISTS (SELECT 1 FROM locked_attempt) "
+        f"RETURNING {c['completed_at']}, {c['updated_at']}), "
+        f"recorded AS ("
+        f"UPDATE {ea_table} SET "
+        f'"receipt" = %s::jsonb, '
+        f'"receipt_pending" = NOT EXISTS (SELECT 1 FROM settled), '
+        f"\"outcome\" = '{EffectAttemptOutcome.APPLIED.value}', "
+        f'"observed_at" = STATEMENT_TIMESTAMP(), '
+        f'"repair_pending" = NOT EXISTS (SELECT 1 FROM settled), '
+        f"\"repair_settled_by\" = '' "
+        f'WHERE "id" IN (SELECT "id" FROM locked_attempt) '
+        f'RETURNING "id") '
+        f"SELECT "
+        f"(SELECT {c['completed_at']} FROM settled LIMIT 1), "
+        f"(SELECT {c['updated_at']} FROM settled LIMIT 1), "
+        f'(SELECT "id" FROM recorded LIMIT 1)'
+    )
+
+
+def execute_fused_inline_bulk_completion(
+    work: models.Model,
+    *,
+    claim_token: object,
+    desired_revision: int,
+    old_progress_json: str,
+    new_progress_json: str,
+    attempt_id: object,
+    attempt_table: str,
+    work_model_label: str,
+    key_column: str,
+    work_identity: object,
+    old_receipt_json: str,
+    new_receipt_json: str,
+) -> tuple[object | None, object | None, object | None]:
+    """Execute the fused post-I/O CTE and return (completed_at, updated_at, recorded_id)."""
+    model = type(work)
+    alias = write_db_alias(model)
+    db = connections[alias]
+    meta = model_sql_meta(model, alias)
+    sql = fused_inline_bulk_complete_sql(model, alias, attempt_table, key_column)
+    params: list[Any] = [
+        meta.pk_field.get_db_prep_save(work.pk, db),
+        claim_token,
+        desired_revision,
+        old_progress_json,
+        attempt_id,
+        work_model_label,
+        work_identity,
+        desired_revision,
+        claim_token,
+        old_receipt_json,
+        desired_revision,
+        new_progress_json,
+        new_receipt_json,
+    ]
+    with db.cursor() as cursor:
+        cursor.execute(sql, params)
+        row = cursor.fetchone()
+    assert row is not None
+    return row[0], row[1], row[2]
