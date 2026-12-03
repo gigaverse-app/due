@@ -45,7 +45,7 @@ def test_one_bulk_call_completes_one_due_work(batch_operation: BatchOperation) -
         and "FOR UPDATE" not in query["sql"]
     ]
     assert unlocked_reads == [], unlocked_reads
-    assert sum(query["sql"] == "COMMIT" for query in queries) == 4
+    assert sum(query["sql"] == "COMMIT" for query in queries) == 3
     # Elapsed retry pacing is process-local; only durable authority and
     # evidence timestamps use database time. Only provider entry reads it
     # separately; claim, renewal, receipt and completion return statement time.

@@ -2,24 +2,36 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import cached_property
 from threading import Event
+from typing import Any
 
 import pytest
 from django.db import IntegrityError, connection, models, transaction
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
-from due.bulk import BulkOutcomeState, BulkResult, BulkRetryPolicy
+from due.bulk import BulkOutcome, BulkOutcomeState, BulkResult, BulkRetryPolicy
+from due.django.capabilities.bulk import BulkEvidenceStore, CapturedBatch
 from due.django.conformance.worker_connection import database_worker_connection
 from due.django.evidence.attempts import attempts_for, prune_resolved_attempts
 from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutcome
 from due.errors import EffectOutcomeUnknownError
-from tests.harness.bulk import BatchReceipt, result
+from tests.harness.bulk import BatchReceipt, ItemResult, result
 from tests.harness.primitive import isolated_primitive_fixture as isolated_primitive_fixture
-from tests.harness.self_work import Chunk, InlineChunk, InlineSendChunk, SendChunk
+from tests.harness.self_work import (
+    Chunk,
+    ChunkFields,
+    ComposedInlineChunk,
+    ComposedInlineSendChunk,
+    InlineChunk,
+    InlineSendChunk,
+    SendChunk,
+)
+from tests.harness.self_work import composed_inline_chunk_environment as composed_inline_chunk_environment
 from tests.harness.self_work import inline_chunk_delivery as inline_delivery
 from tests.harness.self_work import inline_chunk_environment as inline_chunk_environment
 
@@ -248,3 +260,162 @@ def test_inline_completion_failure_keeps_receipt_owed_until_recovery(inline_chun
     assert not attempt.repair_pending and not attempt.receipt_pending
     assert SendChunk.calls == [(work.pk, ("a", "b"))]
     assert SendChunk.accepted_by_work[work.pk] == ["a", "b"]
+
+
+@pytest.mark.parametrize("override", ["pending_keys", "_progress"])
+def test_capture_respects_current_custom_members(inline_chunk, override: str) -> None:
+    if override == "pending_keys":
+
+        class ReorderedMembersSend(InlineSendChunk):
+            def before_batch(self, work: ChunkFields):
+                self.model.objects.filter(pk=work.pk).update(product_status="reverse")
+                return None
+
+            def pending_keys(self, work: ChunkFields) -> tuple[str, ...]:
+                keys = super().pending_keys(work)
+                if work.product_status == "reverse":
+                    return tuple(reversed(keys))
+                return keys
+
+        capability_cls: type[InlineSendChunk] = ReorderedMembersSend
+        expected_members = ("b", "a")
+    else:
+
+        class CustomProgressSend(InlineSendChunk):
+            def before_batch(self, work: ChunkFields):
+                self.model.objects.filter(pk=work.pk).update(product_status="skip-b")
+                return None
+
+            def _progress(self, work: ChunkFields) -> BulkResult[ItemResult]:
+                if work.product_status == "skip-b" and not work.bulk_progress:
+                    return result("b")
+                return super()._progress(work)
+
+        capability_cls = CustomProgressSend
+        expected_members = ("a",)
+
+    capability = capability_cls.for_work(
+        work=InlineChunk, input_fields=inline_delivery.input_fields, policy=inline_delivery.policy
+    )
+    work = InlineChunk.objects.create(universe="acme", bulk_keys=["a", "b"])
+    assert capability.attempt_execution(work.pk)
+    assert SendChunk.calls == [(work.pk, expected_members)]
+    attempt = attempts_for(work).get()
+    assert attempt.receipt is not None
+    assert attempt.receipt["members"] == list(expected_members)
+
+
+def test_custom_store_authorizes_receipt(inline_chunk) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    class AuthorizingBulkStore(BulkEvidenceStore[ItemResult]):
+        def record_applied(self, attempt: EffectAttempt, result: BulkResult[ItemResult], *, complete=None):
+            keys = tuple(item.key for item in result.items)
+            seen.append(keys)
+            if "blocked" in keys:
+                raise PermissionError("store rejected receipt")
+            return super().record_applied(attempt, result, complete=complete)
+
+    class CustomStoreSend(InlineSendChunk):
+        @cached_property
+        def evidence_store(self) -> BulkEvidenceStore[ItemResult]:
+            return AuthorizingBulkStore(self.receipt_model, self.result_type)
+
+    capability = CustomStoreSend.for_work(
+        work=InlineChunk, input_fields=inline_delivery.input_fields, policy=inline_delivery.policy
+    )
+    blocked_work = InlineChunk.objects.create(universe="acme", bulk_keys=["blocked"])
+    with pytest.raises(EffectOutcomeUnknownError) as exc_info:
+        capability.attempt_execution(blocked_work.pk)
+    assert isinstance(exc_info.value.__cause__, PermissionError)
+    blocked_attempt = attempts_for(blocked_work).get()
+    assert blocked_attempt.outcome == EffectAttemptOutcome.UNKNOWN
+    assert blocked_attempt.receipt == {"members": ["blocked"], "result": []}
+
+    allowed_work = InlineChunk.objects.create(universe="acme", bulk_keys=["ok"])
+    assert capability.attempt_execution(allowed_work.pk)
+    allowed_work.refresh_from_db()
+    assert allowed_work.state == DurableWorkState.SUCCEEDED
+    assert seen == [("blocked",), ("ok",)]
+
+
+def test_settled_payload_matches_receipt(composed_inline_chunk) -> None:
+    post_init_calls: list[str] = []
+
+    class MutatingPostInitResult(BaseModel):
+        tag: str
+
+        def model_post_init(self, context: Any) -> None:
+            post_init_calls.append(self.tag)
+            object.__setattr__(self, "tag", f"init:{self.tag}")
+
+    settled: list[BulkResult[MutatingPostInitResult]] = []
+
+    @dataclass(frozen=True)
+    class TrackedComposedInlineSend(ComposedInlineSendChunk):
+        result_type: type[Any] = field(default=MutatingPostInitResult, kw_only=True)
+
+        def send_batch(self, work: ChunkFields, batch: CapturedBatch, payload: None) -> BulkResult[Any]:
+            return BulkResult(
+                items=tuple(
+                    BulkOutcome(
+                        key=key,
+                        state=BulkOutcomeState.COMPLETE,
+                        result=MutatingPostInitResult(tag=f"v-{key}"),
+                    )
+                    for key in batch.keys
+                )
+            )
+
+        def finalize_batch(self, work: ChunkFields, result: BulkResult[Any]) -> None:
+            settled.append(result)
+
+    capability = TrackedComposedInlineSend.for_work(
+        work=ComposedInlineChunk,
+        input_fields=inline_delivery.input_fields,
+        policy=inline_delivery.policy,
+    )
+    work = ComposedInlineChunk.objects.create(universe="acme", bulk_keys=["a", "b"])
+    assert capability.attempt_execution(work.pk)
+    attempt = attempts_for(work).get()
+    assert attempt.receipt is not None
+    assert len(settled) == 1
+    settled_items = {item.key: item.result.tag for item in settled[0].items if item.result is not None}
+    receipt_items = {item["key"]: item["result"]["tag"] for item in attempt.receipt["result"]}
+    assert settled_items == receipt_items == {"a": "init:v-a", "b": "init:v-b"}
+    assert post_init_calls == ["v-a", "v-b"]
+
+
+def test_domain_validation_can_lock_its_decision(inline_chunk) -> None:
+    observed_in_atomic: list[bool] = []
+    reject = False
+    target_pk: Any = None
+
+    class LockingValidationSend(InlineSendChunk):
+        def validate_applied_effect_evidence(self, result: BulkResult[ItemResult]) -> None:
+            observed_in_atomic.append(connection.in_atomic_block)
+            locked = self.model.objects.select_for_update().get(pk=target_pk)
+            assert locked.pk == target_pk
+            if reject:
+                raise ValueError("domain policy rejected evidence")
+
+    capability = LockingValidationSend.for_work(
+        work=InlineChunk, input_fields=inline_delivery.input_fields, policy=inline_delivery.policy
+    )
+    allowed_work = InlineChunk.objects.create(universe="acme", bulk_keys=["a"])
+    target_pk = allowed_work.pk
+    assert capability.attempt_execution(allowed_work.pk)
+    allowed_work.refresh_from_db()
+    assert allowed_work.state == DurableWorkState.SUCCEEDED
+    assert observed_in_atomic == [True]
+
+    reject = True
+    rejected_work = InlineChunk.objects.create(universe="acme", bulk_keys=["b"])
+    target_pk = rejected_work.pk
+    with pytest.raises(EffectOutcomeUnknownError) as exc_info:
+        capability.attempt_execution(rejected_work.pk)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    rejected_attempt = attempts_for(rejected_work).get()
+    assert rejected_attempt.outcome == EffectAttemptOutcome.UNKNOWN
+    assert rejected_attempt.receipt == {"members": ["b"], "result": []}
+    assert observed_in_atomic == [True, True]

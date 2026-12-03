@@ -35,8 +35,8 @@ def test_completion_batches_actual_work_and_receipt_updates(chunk, set_based):
     rows = rows_for(chunk)
     with CaptureQueriesContext(connection) as queries:
         assert all(chunk.attempt_many([row.pk for row in rows], set_based=set_based).values())
-    successes = [q["sql"] for q in queries if q["sql"].startswith("UPDATE") and '"completed_at" =' in q["sql"]]
-    finishes = [q["sql"] for q in queries if q["sql"].startswith("UPDATE") and '"repair_pending" = false' in q["sql"]]
+    successes = [q["sql"] for q in queries if '"completed_at" =' in q["sql"] and "UPDATE " in q["sql"]]
+    finishes = [q["sql"] for q in queries if '"repair_pending" = false' in q["sql"] and "UPDATE " in q["sql"]]
     assert len(successes) == (1 if set_based else 3), successes
     assert len(finishes) == (1 if set_based else 3), finishes
     for i, row in enumerate(rows):

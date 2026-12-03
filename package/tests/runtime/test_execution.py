@@ -31,6 +31,8 @@ from due.django.runtime.counters import CLAIM_COUNTER_CEILING
 from due.django.runtime.tasks import run_durable_work_task
 from due.django.testing import expire_lease
 from tests.harness.primitive import (
+    PrimitiveEffect,
+    PrimitiveOwner,
     PrimitiveWork,
     primitive,
     record,
@@ -267,3 +269,27 @@ def test_a_claim_counter_at_its_column_maximum_saturates_instead_of_failing_ever
     work.refresh_from_db()
     assert work.state == DurableWorkState.CLAIMED
     assert getattr(work, counter) == CLAIM_COUNTER_CEILING
+
+
+def test_superseded_replay_safe_preflight_does_not_call_provider() -> None:
+    """A replay-safe handler superseded during application preflight must not invoke the provider."""
+    calls: list[str] = []
+
+    class PreflightSupersedingEffect(PrimitiveEffect):
+        def apply(self, work, context):
+            PrimitiveWork.objects.filter(pk=work.pk).update(desired_revision=work.desired_revision + 1, payload="newer")
+            return super().apply(work, context)
+
+        def perform_effect(self, work):
+            calls.append(work.payload)
+            return work.payload
+
+    capability = PreflightSupersedingEffect.for_owner(
+        owner=PrimitiveOwner,
+        work=PrimitiveWork,
+        policy=POLICY,
+    )
+    work = record(payload="stale")
+    with pytest.raises(WorkOwnershipLost):
+        capability.execute_now(work)
+    assert calls == []
