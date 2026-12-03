@@ -69,22 +69,32 @@ def test_failed_commit_discards_the_prepared_provider_call(request, layout, monk
     claim = claim_work(type(work), work.pk, lease_duration=operation.policy.lease_duration)
     assert claim is not None
     reached = []
-    concrete = transaction.get_connection()
-    missing = object()
-    original_binding = vars(concrete).get("commit", missing)
+    if layout == "inline_chunk":
 
-    def fail_commit(self):
-        reached.append(operation.current_batch(claim.work).keys)
-        raise DatabaseError("attempt commit failed")
+        def fail_cte(execute, sql, params, many, context):
+            if f'INSERT INTO "{EffectAttempt._meta.db_table}"' in sql:
+                raise DatabaseError("attempt commit failed")
+            return execute(sql, params, many, context)
 
-    with monkeypatch.context() as patch:
-        # Patching the proxy restores a bound instance method that can shadow
-        # later class-level commit instrumentation. Keep the original binding.
-        patch.setattr(type(concrete), "commit", fail_commit)
-        with pytest.raises(DatabaseError, match="attempt commit failed"):
+        with connection.execute_wrapper(fail_cte), pytest.raises(DatabaseError, match="attempt commit failed"):
             operation._apply_with_evidence(claim.work, WorkExecutionContext(claim, operation.policy.lease_duration))
-    assert vars(concrete).get("commit", missing) is original_binding
-    assert reached == [("a", "b")]
+    else:
+        concrete = transaction.get_connection()
+        missing = object()
+        original_binding = vars(concrete).get("commit", missing)
+
+        def fail_commit(self):
+            reached.append(operation.current_batch(claim.work).keys)
+            raise DatabaseError("attempt commit failed")
+
+        with monkeypatch.context() as patch:
+            # Patching the proxy restores a bound instance method that can shadow
+            # later class-level commit instrumentation. Keep the original binding.
+            patch.setattr(type(concrete), "commit", fail_commit)
+            with pytest.raises(DatabaseError, match="attempt commit failed"):
+                operation._apply_with_evidence(claim.work, WorkExecutionContext(claim, operation.policy.lease_duration))
+        assert vars(concrete).get("commit", missing) is original_binding
+        assert reached == [("a", "b")]
     assert SendChunk.calls == []
     assert not EffectAttempt.objects.exists()
     assert not BatchReceipt.objects.exists()

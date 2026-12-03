@@ -196,6 +196,15 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         self, claim: WorkClaim[WorkT]
     ) -> tuple[EffectAttempt, Callable[[WorkT], ResultT | AppliedEffectEvidence[ResultT]]]:
         """One owner for crossing identity, initial evidence and the started hook."""
+        if inherits_unchanged(
+            type(self),
+            DurableExternalOperation,
+            "_before_attempt_commits",
+            "finalize_started",
+            "_initial_effect_receipt",
+        ):
+            attempt = record_effect_attempt(claim)
+            return attempt, self.perform_effect
         perform = self.perform_effect
 
         def before_commit(work: WorkT, attempt: EffectAttempt) -> None:
@@ -217,7 +226,7 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         self, work: WorkT, context: WorkExecutionContext[WorkT]
     ) -> tuple[EffectAttempt, ResultT | None]:
         """Run the scalar crossing and retain evidence already read by its writer."""
-        with context.external_call():
+        with context._fresh_external_call():
             attempt, perform = self._record_crossing(context.claim)
             try:
                 result = effect_result(perform(work))
@@ -284,13 +293,27 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
     ) -> ResultT | None:
         """Commit validated evidence; a bulk receipt may still leave members unknown."""
         require_autocommit()
+        validated = False
+        fast_recorder = getattr(self.evidence_store, "_record_inline_fast", None)
+        if (
+            fast_recorder is not None
+            and attempt.work_model == self.model._meta.label_lower
+            and attempt.outcome == EffectAttemptOutcome.UNKNOWN
+            and attempt.receipt is not None
+        ):
+            self.validate_applied_effect_evidence(result)
+            validated = True
+            fast = fast_recorder(attempt, result, complete=complete)
+            if fast is not None:
+                return fast
         with transaction.atomic():
             # Evidence lock precedes its domain receipt, consistently for normal
             # and late writers. Product settlement is a separate transaction.
             locked = self._lock_evidence_attempt(attempt)
             if locked.outcome == EffectAttemptOutcome.NOT_APPLIED:
                 raise ValueError("applied receipt contradicts definite non-application")
-            self.validate_applied_effect_evidence(result)
+            if not validated:
+                self.validate_applied_effect_evidence(result)
             retained = self.evidence_store.record_applied(locked, result, complete=complete)
         return retained
 

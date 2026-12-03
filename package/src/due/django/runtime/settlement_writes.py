@@ -8,13 +8,16 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any, cast
 from uuid import UUID
 
 from django.db import connection, models
+from django.db.models.functions import Now
 from django.db.models.signals import post_save, pre_save
 
 from due.django.models import DurableWork, EffectAttempt
+from due.django.runtime._sql import model_sql_meta
 
 _SAVE = models.Model.save
 _SAVE_BASE = models.Model.save_base
@@ -22,8 +25,9 @@ _SAVE_TABLE = cast(Any, models.Model)._save_table  # Django's implementation is 
 _DO_UPDATE = models.Model._do_update
 
 
-def can_combine_saves(model: type[DurableWork]) -> bool:
-    """Custom model persistence and signals always retain ordinary model saves."""
+@cache
+def _can_combine_model_structure(model: type[models.Model]) -> bool:
+    """Structural checks that do not change at runtime; signals are checked per call."""
     return (
         type(model.objects) is models.Manager
         and not model._meta.parents
@@ -31,12 +35,17 @@ def can_combine_saves(model: type[DurableWork]) -> bool:
         and model.save_base is _SAVE_BASE
         and cast(Any, model)._save_table is _SAVE_TABLE
         and model._do_update is _DO_UPDATE
-        and not pre_save.has_listeners(model)
-        and not post_save.has_listeners(model)
         and all(
             type(column).__module__.startswith("django.db.models.") and not column.generated
             for column in model._meta.concrete_fields
         )
+    )
+
+
+def can_combine_saves(model: type[models.Model]) -> bool:
+    """Custom model persistence and signals always retain ordinary model saves."""
+    return (
+        _can_combine_model_structure(model) and not pre_save.has_listeners(model) and not post_save.has_listeners(model)
     )
 
 
@@ -47,37 +56,43 @@ def save_completions(rows: Sequence[tuple[DurableWork, Sequence[str]]]) -> None:
     groups: dict[tuple[str, ...], list[DurableWork]] = {}
     for row, names in rows:
         groups.setdefault(tuple(dict.fromkeys(names)), []).append(row)
-    quote = connection.ops.quote_name
     for names, work in groups.items():
         model = type(work[0])
-        fields = [cast(models.Field, model._meta.get_field(name)) for name in names]
-        pk = model._meta.pk
-        assert pk is not None
-        compiler = model.objects.all().query.get_compiler(connection=connection)
+        meta = model_sql_meta(model, connection.alias)
+        fields = [meta.fields_by_name[name] for name in names]
+        pk = meta.pk_field
+        all_fields = [pk, *fields]
+        all_db_types = [meta.db_types_by_name[column.name] for column in all_fields]
+        compiler = None
         values: list[str] = []
         params: list[Any] = []
         for row in work:
             cells: list[str] = []
-            for column in [pk, *fields]:
-                assert isinstance(column, models.Field)
+            for column, db_type in zip(all_fields, all_db_types, strict=True):
                 value = row.pk if column is pk else column.pre_save(row, add=False)
-                value = column.get_db_prep_save(value, connection)
-                if hasattr(value, "resolve_expression"):
+                if type(value) is Now:
+                    cells.append("STATEMENT_TIMESTAMP()")
+                    continue
+                if isinstance(value, models.Value):
+                    value = value.value
+                elif hasattr(value, "resolve_expression"):
+                    if compiler is None:
+                        compiler = model.objects.all().query.get_compiler(connection=connection)
                     expression = value.resolve_expression(compiler.query, allow_joins=False, for_save=True)
                     sql, expression_params = compiler.compile(expression)
                     cells.append(sql)
                     params.extend(expression_params)
-                else:
-                    cells.append(f"%s::{column.db_type(connection)}")
-                    params.append(value)
+                    continue
+                value = column.get_db_prep_save(value, connection)
+                cells.append(f"%s::{db_type}")
+                params.append(value)
             values.append("(" + ", ".join(cells) + ")")
-        columns = [quote(cast(str, column.column)) for column in [pk, *fields]]
-        table = quote(model._meta.db_table)
+        columns = [meta.pk_column, *(meta.quoted_columns_by_name[name] for name in names)]
         assignments = ", ".join(f"{column} = incoming.{column}" for column in columns[1:])
-        completed_column = quote(cast(str, cast(models.Field, model._meta.get_field("completed_at")).column))
-        updated_column = quote(cast(str, cast(models.Field, model._meta.get_field("updated_at")).column))
+        completed_column = meta.quoted_columns_by_name["completed_at"]
+        updated_column = meta.quoted_columns_by_name["updated_at"]
         sql = (
-            f"UPDATE {table} AS target SET {assignments} FROM (VALUES {', '.join(values)}) "
+            f"UPDATE {meta.table} AS target SET {assignments} FROM (VALUES {', '.join(values)}) "
             f"AS incoming ({', '.join(columns)}) WHERE target.{columns[0]} = incoming.{columns[0]} "
             f"RETURNING target.{columns[0]}, target.{completed_column}, target.{updated_column}"
         )
@@ -101,6 +116,17 @@ class _ReceiptWrites:
 
 
 _receipt_writes: ContextVar[_ReceiptWrites | None] = ContextVar("due_settlement_receipt_writes", default=None)
+
+
+def is_combining_receipt_writes() -> bool:
+    scope = _receipt_writes.get()
+    return (
+        scope is not None
+        and scope.active
+        and connection.in_atomic_block
+        and connection.atomic_blocks[-1] is scope.transaction
+        and tuple(connection.savepoint_ids) == scope.savepoints
+    )
 
 
 def finish_receipt(attempt: EffectAttempt, receipt_model: type[models.Model] | None) -> None:

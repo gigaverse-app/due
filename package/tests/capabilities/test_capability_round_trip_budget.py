@@ -59,8 +59,8 @@ pytestmark = [pytest.mark.django_db(transaction=True), pytest.mark.usefixtures("
 #: states, retention looks for expired successes, the tick publishes its holds
 #: and, being clean, stamps its heartbeat at a third clock read.
 IDLE_TICK = [CLOCK, HOLDS, READ_WORK, CLOCK, READ_WORK, COUNT_WORK, READ_WORK, HOLD_CENSUS, CLOCK]
-#: A claim: one locked selection returns the availability/lease clock, then write.
-CLAIM = [LOCK_WORK, UPDATE_WORK]
+#: A claim: one atomic UPDATE ... RETURNING locks, checks availability, and writes the lease.
+CLAIM = [UPDATE_WORK]
 
 
 _round_trips = RoundTrips(work=PrimitiveWork, owner=PrimitiveOwner).of
@@ -158,8 +158,6 @@ def test_a_worker_without_a_reservation_claims_runs_and_settles():
     work = record()
     assert _round_trips(lambda: primitive.attempt_execution(work.pk)) == [
         *CLAIM,
-        # The provider guard renews with the UPDATE's database timestamp.
-        UPDATE_WORK,
         # Settlement: owner before work, then the fenced write and the product callback.
         LOCK_OWNER,
         LOCK_WORK,

@@ -26,8 +26,8 @@ def test_committed_complete_evidence_is_not_loaded_again_for_settlement(request,
     assert work.state == DurableWorkState.SUCCEEDED
     assert work.delivered == ["a", "b", "c"]
     assert SendChunk.accepted_by_work[work.pk] == ["a", "b", "c"]
-    # Receipt ingestion locks the attempt once. Completion retains the work
-    # fence but does not need a second read of fully definite canonical evidence.
+    # Inline receipts update conditionally without a SELECT ... FOR UPDATE;
+    # separate-table receipts lock the attempt once during ingestion and never reload for settlement.
     reads = [
         q["sql"]
         for q in queries
@@ -35,7 +35,7 @@ def test_committed_complete_evidence_is_not_loaded_again_for_settlement(request,
         and f'FROM "{EffectAttempt._meta.db_table}"' in q["sql"]
         and "FOR UPDATE" in q["sql"]
     ]
-    assert len(reads) == 1
+    assert len(reads) == (0 if layout == "composed_inline_chunk" else 1)
 
 
 @pytest.mark.parametrize("layout", ["composed_chunk", "composed_inline_chunk"])

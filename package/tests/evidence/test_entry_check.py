@@ -30,9 +30,10 @@ def test_entry_combines_clock_and_existing_evidence_without_an_extra_read(inline
     claim = prepare_claim(inline_chunk)
     with CaptureQueriesContext(connection) as queries:
         attempt = record_effect_attempt(claim)
-    # Work lock plus combined clock/evidence read, then the UNKNOWN insert.
-    assert sum(query["sql"].startswith("SELECT") for query in queries) == 2
-    assert sum(query["sql"].startswith("INSERT") for query in queries) == 1
+    # Single CTE: lock work, sample post-lock clock_timestamp(), check evidence, and insert UNKNOWN attempt.
+    statements = [query["sql"] for query in queries if query["sql"].startswith(("SELECT", "INSERT", "WITH"))]
+    assert len(statements) == 1, statements
+    assert "clock_timestamp()" in statements[0]
     assert attempt.outcome == EffectAttemptOutcome.UNKNOWN
     assert attempt.started_at < claim.work.lease_expires_at
     with pytest.raises(EffectOutcomeUnknownError):

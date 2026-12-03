@@ -59,8 +59,8 @@ def test_bounded_settlement_shares_commit_and_preserves_provider_boundary(compos
         row.refresh_from_db()
         assert row.delivered == [str(i)]
         assert SendChunk.accepted_by_work[row.pk] == [str(i)]
-    # Three independent claims, entries and receipts, followed by two settlements.
-    assert sum(query["sql"] == "COMMIT" for query in queries) == 11
+    # Three independent autocommit claims, entries and receipts, followed by two explicit settlement transactions.
+    assert sum(query["sql"] == "COMMIT" for query in queries) == 2
 
 
 def test_failed_hook_does_not_block_healthy_rows_or_repeat_provider(composed_inline_chunk, monkeypatch):
