@@ -8,6 +8,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from pytest_obligation.contract import ExtraProof
+from pytest_obligation.evidence.observation import assert_observation
 from pytest_obligation.profiles.eventual_convergence import (
     ConvergentWrite,
     assert_convergent_write_contract,
@@ -18,8 +19,10 @@ from pytest_obligation.worker_death import WorkerDied
 
 from due.django.conformance.delivery import WorkTableDelivery
 from due.django.conformance.regressions import _with_duplicate_effect, _without_recovery
+from due.django.evidence.attempts import attempts_for
+from due.django.models import DurableWorkState, EffectAttemptOutcome
 from due.django.testing import make_due
-from tests.harness.self_work import SendChunk
+from tests.harness.self_work import ComposedInlineSendChunk, SendChunk
 
 
 @dataclass(frozen=True)
@@ -110,4 +113,45 @@ def committed_evidence_proofs(capability: SendChunk) -> tuple[ExtraProof, ...]:
             )
             for name, fault in (("lost_recovery", _without_recovery), ("duplicate_effect", _with_duplicate_effect))
         ),
+    )
+
+
+def prove_projected_finalization(capability: SendChunk, *, raise_in_predicate: bool) -> None:
+    # ARRANGE a work row whose declared finalizer depends on application progress.
+    # REAL PRODUCTION: attempt_execution performs the complete crossing.
+    # EXTERNAL SEAM: SendChunk records each provider call independently.
+    # OBSERVE the application callback, its visible evidence, and terminal state.
+    events = []
+
+    class FinalizingChunk(ComposedInlineSendChunk):
+        fuse_progress_updates_reads = ()
+
+        def finalize_batch_is_noop(self, work, result):
+            if raise_in_predicate:
+                raise ValueError("unavailable settlement hint")
+            return not (work.bulk_progress and work.delivered)
+
+        def finalize_batch(self, work, result):
+            events.append((list(work.delivered), attempts_for(work).get().outcome))
+
+    op = FinalizingChunk.for_work(work=capability.model, input_fields=capability.input_fields, policy=capability.policy)
+    work = op.model.objects.create(universe="acme", bulk_keys=["a"])
+    make_due(work)
+    assert op.attempt_execution(work.pk)
+    work.refresh_from_db()
+    assert_observation(
+        (work.state, events, [keys for pk, keys in SendChunk.calls if pk == work.pk]),
+        (DurableWorkState.SUCCEEDED, [(["a"], EffectAttemptOutcome.APPLIED)], [("a",)]),
+        because="terminal work has a finalized product and a definite receipt for exactly one send",
+    )
+
+
+def projected_finalization_proofs(capability: SendChunk) -> tuple[ExtraProof, ...]:
+    return tuple(
+        ExtraProof(
+            name=f"projected_finalization_{case}",
+            run=partial(prove_projected_finalization, capability, raise_in_predicate=raises),
+            transactional=True,
+        )
+        for case, raises in (("after_progress", False), ("after_hint_failure", True))
     )
