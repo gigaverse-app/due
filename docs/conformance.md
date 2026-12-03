@@ -447,6 +447,24 @@ one production seam and must make the same generated assertion fail:
 | A query scans retained history or loses its index | [Shared PostgreSQL scale proof](../tests/conformance/test_query_scale.py) |
 | Application context leaks between ticks | [Host control](../tests/conformance/test_host.py) |
 
+For bulk operations, compare the exact recipients at three boundaries. Derive
+the expected groups from admitted input and application policy, record the
+provider's arguments, and read the membership stored on each attempt. A final
+total can agree even if the second call sent the wrong group. The
+[Hypothesis cases](../tests/bulk/test_bulk_boundaries.py) vary group sizes,
+selection order, retries and edits committed while a provider call is in flight.
+They run with both inline receipts and a separate receipt table.
+
+To check receipt durability, put a real process death inside the application's
+progress callback. Inspect the receipt and outstanding repair flags immediately
+after the child exits. Then run registered recovery and compare delivered
+members, provider acceptances and resend counts. The
+[process history](../tests/harness/bulk_process.py) binds this case to
+`process_handoffs`, so its execution appears in the obligation report. The
+[hook and settlement cases](../tests/bulk/test_bulk_execution_contract.py)
+also exercise a validator that refuses a receipt and a database trigger that
+suppresses the work update.
+
 The primitive gate fixture owns a toy readiness transition. Its runtime controls
 are valid self-tests, but the production-binding check must reject that transition;
 it cannot certify an application adopter. Bind the real command that lifts the

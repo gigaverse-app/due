@@ -6,6 +6,7 @@ import pytest
 
 from due.django.conformance.suite import effect_contract_suite
 from tests.harness.bounded_settlement import bounded_settlement_proofs
+from tests.harness.bulk_process import projection_history
 from tests.harness.committed_evidence import committed_evidence_proofs
 from tests.harness.primitive import isolated_primitive_fixture as isolated_primitive_fixture
 from tests.harness.self_work import composed_chunk_delivery, composed_inline_chunk_delivery, registered_chunk
@@ -37,6 +38,7 @@ with registered_chunk(composed_inline_chunk_delivery):
             self_work_examples(composed_inline_chunk_delivery, "composed_inline_chunk"),
             extras=bounded_settlement_proofs(composed_inline_chunk_delivery)
             + committed_evidence_proofs(composed_inline_chunk_delivery),
+            process_handoffs=(projection_history(),),
         ),
     )
     class TestComposedInlineReceiptContract:
