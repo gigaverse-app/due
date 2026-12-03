@@ -5,6 +5,7 @@ See docs/architecture.md for Due's guarantees and integration boundaries.
 
 import json
 import logging
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -177,6 +178,8 @@ class WorkClaim[ClaimedWorkT: DurableWork]:
     desired_revision: int
     #: A fused claim is not committed: the locked row still has this stored state and token.
     uncommitted: _UncommittedClaim | None = None
+    #: PostgreSQL tuple xmin captured at claim/accept time for optimistic row-unchanged checks.
+    work_xmin: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def work_id(self) -> WorkId:
@@ -358,6 +361,8 @@ class _SuccessHandoff[WorkT: DurableWork]:
     first_round_budget_exhausted: bool = False
     allow_fused_completion: bool = False
     completed: bool = False
+    lease_renewed_monotonic: float | None = None
+    work_xmin: str | None = None
 
     def for_result(self, result: object) -> Callable[[WorkT], _PreparedWorkUpdates | None] | None:
         return self.prepare if result is self.result else None
@@ -390,7 +395,16 @@ class WorkExecutionContext[ClaimedWorkT: DurableWork]:
             and not model._meta.parents
             and write_db_alias(model) == DEFAULT_DB_ALIAS
         ):
-            yield self.lease_duration
+            renewed_at = self._success.lease_renewed_monotonic
+            fresh_window = min(1.0, self.lease_duration.total_seconds() * 0.05)
+            if (
+                _read_database_clock is _default_read_database_clock
+                and renewed_at is not None
+                and (time.monotonic() - renewed_at) < fresh_window
+            ):
+                yield None
+            else:
+                yield self.lease_duration
         else:
             # A separate owner lock may wait. Start the existing lease clock before
             # that wait, and preserve overridden entry guards and manager visibility.
@@ -572,6 +586,27 @@ def _compile_eligible_candidate_sql(candidates: QuerySet[Any], alias: str) -> tu
     return sql, list(params)
 
 
+def _claim_from_row[WorkT: DurableWork](
+    model: type[WorkT],
+    db: Any,
+    row: tuple[Any, ...],
+    alias: str,
+    *,
+    token: UUID | None = None,
+) -> WorkClaim[WorkT]:
+    work = hydrate_row(model, db, row[:-1], alias)
+    work_xmin = str(row[-1]) if row[-1] is not None else None
+    claim_token = token if token is not None else work.fencing_token
+    assert claim_token is not None
+    return WorkClaim(
+        work=work,
+        token=claim_token,
+        claim_generation=work.claim_generation,
+        desired_revision=work.desired_revision,
+        work_xmin=work_xmin,
+    )
+
+
 def _claim_work_fast[WorkT: DurableWork](
     model: type[WorkT],
     work_id: WorkId,
@@ -631,14 +666,9 @@ def _claim_work_fast[WorkT: DurableWork](
     if row is None:
         record_work_operation(model._meta.label_lower, DurableWorkOperation.CLAIM_MISSED)
         return None
-    work = hydrate_row(model, db, row, alias)
+    claim = _claim_from_row(model, db, row, alias)
     record_work_operation(model._meta.label_lower, DurableWorkOperation.CLAIMED)
-    return WorkClaim(
-        work=work,
-        token=work.fencing_token,
-        claim_generation=work.claim_generation,
-        desired_revision=work.desired_revision,
-    )
+    return claim
 
 
 #: The fields a claim writes, in the order an ordinary claim saves them.
@@ -1644,8 +1674,7 @@ def _accept_delivery_fast[WorkT: DurableWork](
         # With an eligibility gate, a miss may be an ineligible QUEUED row that
         # must be revoked back to READY under the locked fallback path.
         return _USE_FALLBACK if eligibility is not None else None
-    work = hydrate_row(model, db, row, alias)
-    return WorkClaim(work, token, work.claim_generation, work.desired_revision)
+    return _claim_from_row(model, db, row, alias, token=token)
 
 
 def _claim_with_attempt[WorkT: DurableWork](
@@ -1700,9 +1729,8 @@ def _claim_with_attempt[WorkT: DurableWork](
                 if not accept:
                     record_work_operation(work_model_label, DurableWorkOperation.CLAIM_MISSED)
                 return None, _PreRecordedClaim()
-            work = hydrate_row(model, db, row, alias)
-            assert work.fencing_token is not None
-            claim = WorkClaim(work, work.fencing_token, work.claim_generation, work.desired_revision)
+            claim = _claim_from_row(model, db, row, alias)
+            work = claim.work
 
             receipt: dict[str, object] | None = None
             can_insert = work.lease_expires_at is not None
@@ -2002,6 +2030,10 @@ def _execute_claim[WorkT: DurableWork, ResultT](
         context._success.started_monotonic = pre_recorded.started_monotonic
         context._success.first_round_budget_checked = pre_recorded.first_round_budget_checked
         context._success.first_round_budget_exhausted = pre_recorded.first_round_budget_exhausted
+    elif claim.uncommitted is None:
+        context._success.lease_renewed_monotonic = time.monotonic()
+    if claim.uncommitted is None:
+        context._success.work_xmin = claim.work_xmin
     context._success.allow_fused_completion = completion is None and not database_only and not fused
     try:
         # Database callbacks and their settlement share one commit. Acquire the

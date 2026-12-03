@@ -47,12 +47,12 @@ costs:
     insert due_effectattempt: 1
     insert tests_batchreceipt: 1
     lock due_effectattempt: 2
-    lock tests_chunk: 1
+    lock tests_chunk: 2
     read tests_batchreceipt: 2
     select clock_timestamp(), exists (…): 1
     update due_effectattempt: 2
     update tests_batchreceipt: 2
-    update tests_chunk: 4
+    update tests_chunk: 3
 - contract: 'chunk_self_test: per owed row'
   statements:
     update tests_chunk: 1
@@ -70,12 +70,12 @@ costs:
     insert due_effectattempt: 1
     insert tests_batchreceipt: 1
     lock due_effectattempt: 1
-    lock tests_composedchunk: 1
+    lock tests_composedchunk: 2
     read tests_batchreceipt: 1
     select clock_timestamp(), exists (…): 1
     update due_effectattempt: 2
     update tests_batchreceipt: 2
-    update tests_composedchunk: 3
+    update tests_composedchunk: 2
 - contract: 'composed_chunk_self_test: per owed row'
   statements:
     update tests_composedchunk: 1
