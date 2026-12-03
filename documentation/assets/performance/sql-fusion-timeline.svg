@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="690" viewBox="0 0 1120 690" role="img" aria-labelledby="title desc">
   <title id="title">Collapsing Due's PostgreSQL Coordination Waterfall from 5 Commits to 2 Commits</title>
-  <desc id="desc">Visual comparison of PostgreSQL transactions, locks, and statements for one inline bulk external operation across Due 0.14.1 (5 server commits, 20 statements), PR #218 (4 commits, 7 statements), and Due 0.14.3 Phase A plus Phase B (2 server commits, 3 statements) while preserving work-to-attempt lock order and crash-safe receipt repair.</desc>
+  <desc id="desc">Visual comparison of PostgreSQL transactions, locks, and statements for one inline bulk external operation across Due 0.14.1 (5 server commits, 20 statements), PR #218 (4 commits, 7 statements), and Due 0.14.3 Phase A plus Phase B (2 server commits, 3 statements) with independently repairable receipts after fence loss.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", DejaVu Sans, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
@@ -142,7 +142,7 @@
     <rect x="600" y="0" width="420" height="114" rx="10" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.5"/>
     <text x="616" y="22" fill="#134e4a" font-size="12.5" font-weight="700">Phase B · Post-I/O (1 Autocommit CTE, 1 RTT, 1 Commit)</text>
     <text x="616" y="42" class="mono" font-size="10.8" fill="#0f172a">WITH locked_work → locked_attempt → settled → recorded</text>
-    <text x="616" y="61" fill="#0f172a" font-size="11.5">• Strict <tspan class="mono" font-size="10.5">work → attempt</tspan> lock order (deadlock-free)</text>
+    <text x="616" y="61" fill="#0f172a" font-size="11.5">• 0.14.3 used sibling lock CTEs; see the corrected order below the figure</text>
     <text x="616" y="79" fill="#0f172a" font-size="11.5">• Custom <tspan class="mono" font-size="10.5">progress_updates</tspan> unlocks via <tspan class="mono" font-size="10.5">fuse_progress_updates_reads</tspan></text>
     <text x="616" y="98" fill="#115e59" font-size="11">✓ Single round trip settles work + records canonical APPLIED receipt</text>
 

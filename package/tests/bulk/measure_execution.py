@@ -2,10 +2,12 @@
 
 From package/, run ../.venv/bin/python -m pytest -qs tests/bulk/measure_execution.py.
 Set DUE_DATABASE_URL to use a latency proxy. The SELECT 1 probe measures that path.
+Set DUE_BENCH_FUSED_PROJECTION=1 to measure the opt-in projected completion path.
 WAL is cluster-wide. Keep other writers idle throughout the sample.
 """
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from statistics import median, quantiles
 from threading import Barrier
@@ -15,8 +17,15 @@ import pytest
 from django.db import connection
 
 from tests.harness.primitive import isolated_primitive_fixture as isolated_primitive_fixture
-from tests.harness.self_work import SendChunk
+from tests.harness.self_work import ComposedInlineSendChunk, SendChunk
 from tests.harness.self_work import composed_inline_chunk_environment as composed_inline_chunk_environment
+
+
+class ProjectedChunk(ComposedInlineSendChunk):
+    fuse_progress_updates_reads = ()
+
+    def finalize_batch_is_noop(self, work, result):
+        return bool(work.bulk_keys)
 
 
 def server_counters() -> tuple[int, int]:
@@ -35,6 +44,10 @@ def server_counters() -> tuple[int, int]:
 @pytest.mark.django_db(transaction=True)
 def test_measure_completed_chunks(composed_inline_chunk: SendChunk, workers: int) -> None:
     operation = composed_inline_chunk
+    if os.environ.get("DUE_BENCH_FUSED_PROJECTION") == "1":
+        operation = ProjectedChunk.for_work(
+            work=operation.model, input_fields=operation.input_fields, policy=operation.policy
+        )
     members = [str(i) for i in range(10)]
     count = 96
     rows = operation.model.objects.bulk_create(

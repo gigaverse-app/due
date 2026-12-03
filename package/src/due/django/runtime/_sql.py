@@ -628,7 +628,10 @@ def fused_inline_bulk_complete_sql(
         f"FOR UPDATE), "
         f"locked_attempt AS MATERIALIZED ("
         f'SELECT "id" FROM {ea_table} '
-        f'WHERE "id" = %s AND "work_model" = %s AND {ea_key} = %s '
+        # Resolving the attempt's work identity consumes locked_work before FOR UPDATE.
+        # On fence loss the captured identity still admits the independent receipt write.
+        f'WHERE "id" = %s AND "work_model" = %s '
+        f"AND {ea_key} = COALESCE((SELECT {meta.pk_column} FROM locked_work), %s) "
         f'AND "desired_revision" = %s AND "claim_token" = %s '
         f"AND \"outcome\" = '{EffectAttemptOutcome.UNKNOWN.value}' "
         f'AND "receipt" = %s::jsonb '
@@ -653,6 +656,9 @@ def fused_inline_bulk_complete_sql(
         f"{select_settled}"
         f'(SELECT "id" FROM recorded LIMIT 1), '
         f"{'NULL' if complete else '(SELECT new_xmin FROM settled LIMIT 1)'}"
+        # Assert settled => recorded inside the statement. PostgreSQL rolls back both
+        # writes on division by zero. A client-side check is too late in autocommit.
+        " WHERE 1 / (EXISTS (SELECT 1 FROM recorded) OR NOT EXISTS (SELECT 1 FROM settled))::int = 1"
     )
 
 

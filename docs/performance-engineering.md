@@ -13,7 +13,7 @@ We refused that tradeoff. Across a focused series of releases from `django-due` 
 
 - On a matched two-stage durable workflow against **Procrastinate 3.10**, Due runs **9.1–9.8× faster** (`295.6–318.4 ms` vs `2,897.5 ms`) while passing the same 11-case real-process crash matrix.
 - On Due's own bulk execution benchmark, single-worker throughput jumped **2.17×** (`87.8 → 190.1 jobs/s`), 8-worker throughput jumped **3.82×** (`188.3 → 720.1 jobs/s`), and Python CPU dropped **4.13×** (`537 → 130 µs/member`).
-- Against Gigaverse's own **hand-tuned, task-specific native bulk email engine**—written solely for SES reminder campaigns with zero generic framework layer—`django-due==0.14.3` now wins **5 out of 5** production scenarios (**−7.8% to −33.9% wall time**), using **45.5% fewer SQL statements** (`6.0` vs `11.0`) and **66.7% fewer commits** (`1.0` vs `3.0`) per 50-recipient chunk, while providing stronger fencing, receipt durability, and generated crash proofs.
+- Against Gigaverse's own **hand-tuned, task-specific native bulk email engine**—written solely for SES reminder campaigns with zero generic framework layer—`django-due==0.14.3` now wins **5 out of 5** production scenarios (**−7.8% to −33.9% wall time**), using **45.5% fewer SQL statements** (`6.0` vs `11.0`) and **66.7% fewer explicit Django commits** (`1.0` vs `3.0`) per 50-recipient chunk, while providing stronger fencing, receipt durability, and generated crash proofs.
 
 This article explains the techniques that made that possible, the benchmarks that proved it (including one optimization we reverted when wall time did not move), how [pytest-obligation](https://github.com/gigaverse-app/pytest-obligation) let us rewrite hot-path SQL without breaking production invariants, and why **AI agents paired with executable contracts** turned out to be remarkably effective at systems performance tuning.
 
@@ -136,12 +136,7 @@ SELECT
     (SELECT count(*) FROM recorded) AS recorded_count
 ```
 
-Look closely at what that single CTE guarantees:
-
-1. **Strict `work → attempt` lock order:** `locked_work` locks the work row before `locked_attempt` locks `due_effectattempt`, eliminating deadlocks with concurrent recovery or settlement.
-2. **Fence loss in flight is crash-safe:** if another worker reclaimed the row while the provider call was in flight, `locked_work` and `settled` are empty—so the work row is untouched—yet `recorded` *still commits* `outcome = 'applied'` with `repair_pending = true` and `receipt_pending = true`. Recovery settles the work locally from the receipt without ever calling the provider again.
-3. **`BEFORE UPDATE` triggers returning `NULL` are crash-safe:** even if a database trigger suppresses `settled` after `locked_work` matched, `NOT EXISTS (SELECT 1 FROM settled)` still leaves `repair_pending = true` so the receipt is never lost.
-4. **Concurrent webhook mutation falls back cleanly:** if `receipt = old_receipt_json` misses, both `settled` and `recorded` write zero rows and Due falls back to its locked merge path.
+The SQL above sketches the original 0.14.3 data flow. In that version PostgreSQL could lock the attempt first, and a suppressed attempt update could leave work marked successful. The corrected [completion statement](../package/src/due/django/runtime/_sql.py) resolves the attempt’s work identity through the locked work row. On fence loss it uses the captured identity so it can still store the receipt for repair. Before the statement commits, it requires every settled row to have a recorded receipt. If a webhook changed the receipt first, Due falls back to the ordinary locked merge.
 
 **PR #223 (`django-due==0.14.3`) unlocked Phase B for real production applications.** In `#221`, any capability with custom `progress_updates` or custom receipt validation had to opt out of Phase B so user code would never run before the receipt was durable or read stale fields. In `#223`, capabilities can explicitly declare:
 
@@ -150,7 +145,7 @@ Look closely at what that single CTE guarantees:
 - `execution_scope()` (reusable campaign/batch session across chunks)
 - `finalize_batch_is_noop()` (skip post-batch re-read when no hook needs it)
 
-With those opt-in contracts—verified by conformance tests so an undeclared read or side effect cannot slip through—real production bulk operations run at full 2-commit speed.
+A pure finalizer predicate sees the projected concrete fields. An inconclusive decision or a predicate failure takes the independent receipt path. The eligible inline path takes two server commits.
 
 ### 2.6 Knowing When to Revert ([PR #163](https://github.com/gigaverse-app/due/pull/163) → [PR #167](https://github.com/gigaverse-app/due/pull/167))
 
@@ -204,9 +199,9 @@ The hardest benchmark for any general library is a **hand-written, task-specific
 
 When we migrated that engine onto Due (`gigaverse-backend` PR `#5549`), `django-due==0.14.2` initially trailed native `main` by **+19.6% to +31.6%**. Upgrading to `django-due==0.14.3` ([PR #223](https://github.com/gigaverse-app/due/pull/223)) and adopting `pure_evidence_validation`, `fuse_progress_updates_reads`, `execution_scope()`, `finalize_batch_is_noop()`, and campaign-scoped chunk draining flipped every single scenario:
 
-![Two-panel quantitative bar chart showing Due 0.14.3 beating hand-tuned native bulk email on all 5 scenarios by 7.8% to 33.9% wall time, cutting marginal per-chunk SQL statements by 45.5% and commits by 66.7% while matching WAL volume](../documentation/assets/performance/due-vs-native-bulk-email.svg)
+![Two-panel quantitative bar chart showing Due 0.14.3 beating hand-tuned native bulk email on all 5 scenarios by 7.8% to 33.9% wall time, cutting marginal per-chunk SQL statements by 45.5% and explicit Django commits by 66.7% while matching WAL volume](../documentation/assets/performance/due-vs-native-bulk-email.svg)
 
-| Scenario (ABBA interleaved, N=10/arm, PG15, zero-delay SES stub) | Native (`main`) | Due `0.14.2` (before)* | Due `0.14.3` + Tier 1/2 | Δ vs Native | SQL (Native → Due) | Commits (Native → Due) | WAL KB (Native → Due) |
+| Scenario (ABBA interleaved, N=10/arm, PG15, zero-delay SES stub) | Native (`main`) | Due `0.14.2` (before)* | Due `0.14.3` + Tier 1/2 | Δ vs Native | SQL (Native → Due) | Explicit Django commits (Native → Due) | WAL KB (Native → Due) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **50t / 2 chunks (success)** | 45.75 ms | 49.96 ms (+19.6%) | **39.53 ms** | **−13.6%** | 41 → **32** (−22%) | 7 → **3** (−57%) | 9.55 → 11.69 |
 | **100t / 3 chunks (success)** | 59.92 ms | 71.17 ms (+22.3%) | **55.22 ms** | **−7.8%** | 52 → **38** (−27%) | 10 → **4** (−60%) | 16.28 → 19.08 |
@@ -220,8 +215,10 @@ Look at the **marginal cost per 50-recipient chunk** (`50t → 200t`, divided by
 
 - **Wall time per chunk:** `16.28 ms` (Native) → **`14.57 ms`** (Due, **−10.5%**)
 - **SQL statements per chunk:** `11.0` (Native) → **`6.0`** (Due, **−45.5%**)
-- **Server commits per chunk:** `3.0` (Native) → **`1.0`** (Due, **−66.7%**)
+- **Explicit Django commits per additional chunk:** `3.0` (Native) → **`1.0`** (Due, **−66.7%**)
 - **WAL volume per chunk:** `7.28 KB` (Native) → **`7.34 KB`** (Due, **+0.8% parity**)
+
+The mail benchmark counts calls to Django’s explicit commit method. Autocommit statements also commit on PostgreSQL. The table measures delivery wall time directly.
 
 And critically, the Due version is **safer than the hand-tuned native code it replaced**: it enforces formal ownership-token fencing, records `UNKNOWN` attempt receipts before SES calls so crashes never double-send recipients, repairs interrupted settlements automatically from durable receipts, and carries generated `pytest-obligation` conformance and statement-cost proofs on every PR.
 

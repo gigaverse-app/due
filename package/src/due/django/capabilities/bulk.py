@@ -827,7 +827,11 @@ class DurableBulkExternalOperation[
         yield None
 
     def finalize_batch_is_noop(self, work: WorkT, result: BulkResult[ResultT]) -> bool:
-        """Return True when ``finalize_batch`` has no side effects for this completing batch."""
+        """Whether finalization is inert given this result and the projected concrete work fields.
+
+        Overrides must be read-only. They may also inspect execution-local context
+        that stays stable through settlement.
+        """
         return _is_noop_callable(type(self).finalize_batch)
 
     def observe_batch(
@@ -1173,9 +1177,6 @@ class DurableBulkExternalOperation[
                 return None, None, False, None
             encoded_progress = self.progress_adapter.dump_python(predicted, mode="json")["items"]
 
-        if not self.finalize_batch_is_noop(work, retained):
-            return None, None, False, None
-
         validated = self._validate_pure_evidence(attempt, result)
 
         extra_updates: dict[str, object] | None = None
@@ -1197,6 +1198,27 @@ class DurableBulkExternalOperation[
             check_fields = tuple(
                 dict.fromkeys((*self.fuse_progress_updates_reads, *(extra_updates.keys() if extra_updates else ())))
             )
+
+        # Finalizers see the post-projection row. A dynamic decision may read any
+        # concrete field, so only trust it under a whole-row version check.
+        if not inherits_unchanged(type(self), DurableBulkExternalOperation, "finalize_batch_is_noop"):
+            if work_xmin is None:
+                return None, None, validated, None
+            previous = {}
+            try:
+                work.bulk_progress = encoded_progress
+                for name, value in (extra_updates or {}).items():
+                    previous[name] = getattr(work, name)
+                    setattr(work, name, value)
+                if not self.finalize_batch_is_noop(work, retained):
+                    return None, None, validated, None
+            except Exception:
+                # A settlement hint must never prevent independent receipt recording.
+                return None, None, validated, None
+            finally:
+                work.bulk_progress = old_progress
+                for name, value in previous.items():
+                    setattr(work, name, value)
 
         is_complete = target_state is BulkOutcomeState.COMPLETE
         key_field = "work_id" if attempt.work_id is not None else "work_uuid"
