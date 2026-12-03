@@ -248,6 +248,7 @@ def _record_effect_attempt_cte[WorkT: DurableWork](
 def record_effect_attempt[WorkT: DurableWork](
     claim: WorkClaim[WorkT],
     *,
+    renew_for: timedelta | None = None,
     before_commit: Callable[[WorkT, EffectAttempt], None] | None = None,
     initial_receipt: Callable[[WorkT], JsonValue] | None = None,
     _precomputed_receipt: JsonValue = None,
@@ -257,7 +258,7 @@ def record_effect_attempt[WorkT: DurableWork](
 ) -> EffectAttempt:
     """Commit an UNKNOWN attempt under the current fence, before external I/O."""
     require_autocommit()
-    if before_commit is None and (initial_receipt is None or _check_progress):
+    if renew_for is None and before_commit is None and (initial_receipt is None or _check_progress):
         fast = _record_effect_attempt_cte(
             claim,
             receipt_obj=_precomputed_receipt,
@@ -271,7 +272,7 @@ def record_effect_attempt[WorkT: DurableWork](
     with transaction.atomic():
         if before_commit is not None:
             lock_work_owner(claim.work)
-        current = claim.locked_work()
+        current = claim.locked_work(renew_for=renew_for)
         # The lease can expire while SELECT FOR UPDATE waits. Sample the
         # authoritative clock only after acquiring the row, and use that same
         # instant for this attempt's start inside the protected transaction.

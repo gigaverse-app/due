@@ -39,6 +39,7 @@ from due.django.runtime._sql import (
     claim_work_sql,
     hydrate_row,
     locked_row_sql,
+    model_sql_meta,
     renew_work_sql,
     save_single_completion,
 )
@@ -208,7 +209,7 @@ class WorkClaim[ClaimedWorkT: DurableWork]:
             "attempt_count": self.uncommitted.attempt_count,
         }
 
-    def locked_work(self) -> ClaimedWorkT | None:
+    def locked_work(self, *, renew_for: timedelta | None = None) -> ClaimedWorkT | None:
         """Read current ownership without rebuilding a fixed ORM query.
 
         Custom managers and multi-table models keep their ordinary query path.
@@ -216,14 +217,22 @@ class WorkClaim[ClaimedWorkT: DurableWork]:
         """
         manager = self.model.objects
         if type(manager) is not models.Manager or self.model._meta.parents:
+            if renew_for is not None:
+                raise ValueError("combined renewal requires a plain work table")
             return self.owned_work().select_for_update().first()
-        return locked_row(manager, self._authority(), subject="work")
+        row = locked_row(manager, self._authority(), subject="work", renew_for=renew_for)
+        if renew_for is not None:
+            if row is None:
+                _record_renewal(self.model, False)
+            else:
+                transaction.on_commit(partial(_record_renewal, self.model, True))
+        return row
 
 
 def locked_row[RowT: models.Model](
-    manager: models.Manager[RowT], lookup: Mapping[str, object], *, subject: str
+    manager: models.Manager[RowT], lookup: Mapping[str, object], *, subject: str, renew_for: timedelta | None = None
 ) -> RowT | None:
-    """Lock and read the one row matching exact column equalities, without query compilation.
+    """Lock and hydrate one row matching exact column equalities, optionally renewing its lease.
 
     This is always a database read, never a cached row. Direct hydration retains
     Django field conversion, from_db and model init signals while keeping the
@@ -237,11 +246,34 @@ def locked_row[RowT: models.Model](
     db = connections[alias]
     if not db.in_atomic_block:
         raise transaction.TransactionManagementError(f"{subject} locking requires a transaction")
-    sql = locked_row_sql(model, alias, tuple(lookup))
     params: list[Any] = list(lookup.values())
+    if renew_for is None:
+        sql = locked_row_sql(model, alias, tuple(lookup))
+    else:
+        meta = model_sql_meta(model, alias)
+        predicates = []
+        for name in lookup:
+            col = meta.quoted_columns_by_name.get(name)
+            if col is None:
+                field_obj = model._meta.get_field(name)
+                assert isinstance(field_obj, models.Field)
+                col = db.ops.quote_name(cast(str, field_obj.column))
+            predicates.append(f"{col} = %s")
+        predicate = " AND ".join(predicates)
+        # The renewal UPDATE acquires the lock and returns the fresh inputs.
+        # Both assignments use statement start, so lock wait consumes the lease.
+        compiler = manager.all().query.get_compiler(using=alias)
+        clock, clock_params = compiler.compile(_database_statement_clock())
+        expiry = meta.quoted_columns_by_name["lease_expires_at"]
+        updated = meta.quoted_columns_by_name["updated_at"]
+        sql = (
+            f"UPDATE {meta.table} SET {expiry} = {clock} + %s, {updated} = {clock} "
+            f"WHERE {predicate} RETURNING {meta.columns_sql}"
+        )
+        params = [*clock_params, renew_for, *clock_params, *params]
     with db.cursor() as cursor:
         # Identifiers come from cached model metadata; every value is a bound
-        # parameter, and FOR UPDATE retains serialization with late writers.
+        # parameter, and FOR UPDATE / UPDATE retains serialization with late writers.
         cursor.execute(sql, params)
         row = cursor.fetchone()
     return None if row is None else hydrate_row(model, db, row)
@@ -311,6 +343,28 @@ class WorkExecutionContext[ClaimedWorkT: DurableWork]:
     _success: _SuccessHandoff[ClaimedWorkT] = field(
         default_factory=_SuccessHandoff, init=False, repr=False, compare=False
     )
+
+    @contextmanager
+    def _effect_entry(self) -> Iterator[timedelta | None]:
+        """Pass renewal to the attempt writer when it can acquire the first lock."""
+        if type(self) is WorkExecutionContext and self._success.consume_fresh_claim():
+            require_autocommit()
+            yield None
+            return
+        model = self.claim.model
+        if (
+            type(self) is WorkExecutionContext
+            and model.work_owner_field is None
+            and type(model.objects) is models.Manager
+            and not model._meta.parents
+            and model.objects.select_for_update().db == connection.alias
+        ):
+            yield self.lease_duration
+        else:
+            # A separate owner lock may wait. Start the existing lease clock before
+            # that wait, and preserve overridden entry guards and manager visibility.
+            with self.external_call():
+                yield None
 
     @contextmanager
     def external_call(self) -> Iterator[None]:
@@ -639,10 +693,7 @@ def renew_work[WorkT: DurableWork](
             with db.cursor() as cursor:
                 cursor.execute(sql, params)
                 renewed = cursor.rowcount == 1
-            record_work_operation(
-                claim.model._meta.label_lower,
-                (DurableWorkOperation.RENEWED if renewed else DurableWorkOperation.OWNERSHIP_LOST),
-            )
+            _record_renewal(claim.model, renewed)
             return renewed
     renewed_at_expr = statement_time(now)
     updated = claim.owned_work().update(
@@ -650,11 +701,15 @@ def renew_work[WorkT: DurableWork](
         updated_at=renewed_at_expr,
     )
     renewed = updated == 1
-    record_work_operation(
-        claim.model._meta.label_lower,
-        (DurableWorkOperation.RENEWED if renewed else DurableWorkOperation.OWNERSHIP_LOST),
-    )
+    _record_renewal(claim.model, renewed)
     return renewed
+
+
+def _record_renewal(model: type[DurableWork], renewed: bool) -> None:
+    record_work_operation(
+        model._meta.label_lower,
+        DurableWorkOperation.RENEWED if renewed else DurableWorkOperation.OWNERSHIP_LOST,
+    )
 
 
 def reopen_locked_work[WorkT: DurableWork](current: WorkT, *, available_at: datetime, reason: str) -> None:

@@ -596,10 +596,11 @@ class DurableBulkExternalOperation[
         return super()._desired_work(owner=owner, work=work)
 
     def _record_crossing(
-        self, claim: WorkClaim[WorkT]
+        self, claim: WorkClaim[WorkT], *, renew_for: timedelta | None = None
     ) -> tuple[EffectAttempt, Callable[[WorkT], AppliedEffectEvidence[BulkResult[ResultT]] | BulkResult[ResultT]]]:
         if (
-            self.receipt_model is None
+            renew_for is None
+            and self.receipt_model is None
             and inherits_unchanged(type(self), DurableExternalOperation, "finalize_started")
             and inherits_unchanged(
                 type(self),
@@ -624,7 +625,7 @@ class DurableBulkExternalOperation[
                 raise EffectAttempt.DoesNotExist("the crossing has no captured inline receipt")
             batch = CapturedBatch(attempt.pk, tuple(attempt.receipt["members"]))
             return attempt, lambda current: self._perform_batch(current, batch)
-        return super()._record_crossing(claim)
+        return super()._record_crossing(claim, renew_for=renew_for)
 
     def _before_attempt_commits(self, work: WorkT, attempt: EffectAttempt) -> Callable[[WorkT], BulkResult[ResultT]]:
         if self.receipt_model is not None:
