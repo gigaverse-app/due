@@ -63,10 +63,17 @@ def merge_bulk_evidence[ResultT: BaseModel](
                 raise ValueError("bulk evidence contradicts an earlier definite outcome")
             continue  # Stale uncertainty cannot erase definite evidence.
         merged[item.key] = item
-    return BulkResult(
+    return BulkResult.model_construct(
+        _fields_set={"items"},
         items=tuple(
-            merged[key] if key in merged else BulkOutcome(key=key, state=BulkOutcomeState.UNKNOWN) for key in members
-        )
+            merged[key]
+            if key in merged
+            else BulkOutcome.model_construct(
+                _fields_set={"key", "state"}, key=key, state=BulkOutcomeState.UNKNOWN, result=None
+            )
+            for key in members
+        ),
+        diagnostics=None,
     )
 
 
@@ -86,7 +93,11 @@ def advance_progress[ResultT: BaseModel](
                 raise ValueError("a completed batch member cannot be overwritten")
             continue
         by_key[item.key] = item
-    return BulkResult(items=tuple(by_key[key] for key in keys if key in by_key))
+    return BulkResult.model_construct(
+        _fields_set={"items"},
+        items=tuple(by_key[key] for key in keys if key in by_key),
+        diagnostics=None,
+    )
 
 
 def pending_members[ResultT: BaseModel](keys: Sequence[str], progress: BulkResult[ResultT]) -> tuple[str, ...]:

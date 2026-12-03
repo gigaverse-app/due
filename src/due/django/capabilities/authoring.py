@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from enum import StrEnum
-from functools import partial
+from functools import cache, partial
 from typing import Any, ClassVar, Self, cast, final
 from uuid import UUID
 
@@ -944,7 +944,9 @@ class _DurableWorkTransaction[
             # Enrollment and claiming share the coordination clock. The model
             # default remains a safeguard for direct ORM inserts, not a second
             # clock source for library-authored work.
-            desired.available_at = not_before if not_before is not None else database_now()
+            desired.available_at = cast(
+                datetime, not_before if not_before is not None else statement_time(database_now)
+            )
             desired.save(force_insert=True)
             current = desired
         elif not self._capability._same_domain_state(current, desired):
@@ -1174,26 +1176,15 @@ class OwnedDurableWorkCapability[
 
     @property
     def owner_attname(self) -> str:
-        if self.owner_field_name is None:
-            return self.model._meta.pk.attname
-        owner_field = self.model._meta.get_field(self.owner_field_name)
-        assert isinstance(owner_field, models.OneToOneField)
-        return owner_field.attname
+        return _owner_attname(self.model, self.owner_field_name)
 
     @property
     def coordination_field_names(self) -> frozenset[str]:
-        return frozenset(model_field.name for model_field in DurableWork._meta.concrete_fields)
+        return _coordination_field_names()
 
     @property
     def _application_fields(self) -> tuple[models.Field[Any, Any], ...]:
-        coordination_field_names = self.coordination_field_names
-        return tuple(
-            model_field
-            for model_field in self.model._meta.concrete_fields
-            if not model_field.primary_key
-            and model_field.name not in coordination_field_names
-            and model_field.name != self.owner_field_name
-        )
+        return _application_fields_for(self.model, self.owner_field_name)
 
     @property
     def domain_fields(self) -> tuple[models.Field[Any, Any], ...]:
@@ -1204,9 +1195,7 @@ class OwnedDurableWorkCapability[
         them on existing rows and cannot initialize them. Rich capabilities
         without an explicit declaration retain their historical inference.
         """
-        if self.input_fields is None:
-            return self._application_fields
-        return tuple(field for field in self._application_fields if field.name in self.input_fields)
+        return _domain_fields_for(self.model, self.owner_field_name, self.input_fields)
 
     @contextmanager
     def atomic(
@@ -1371,3 +1360,43 @@ def _validate_simple_callbacks(
             raise TypeError(f"{method} is runtime-owned on {mode.__name__}; use its product callback or the rich mode")
     if capability.input_fields is None:
         raise TypeError(f"{mode.__name__} requires explicit input_fields")
+
+
+@cache
+def _coordination_field_names() -> frozenset[str]:
+    return frozenset(model_field.name for model_field in DurableWork._meta.concrete_fields)
+
+
+@cache
+def _owner_attname(model: type[UniverseDurableWork], owner_field_name: str | None) -> str:
+    if owner_field_name is None:
+        return model._meta.pk.attname
+    owner_field = model._meta.get_field(owner_field_name)
+    assert isinstance(owner_field, models.OneToOneField)
+    return owner_field.attname
+
+
+@cache
+def _application_fields_for(
+    model: type[UniverseDurableWork], owner_field_name: str | None
+) -> tuple[models.Field[Any, Any], ...]:
+    coordination_field_names = _coordination_field_names()
+    return tuple(
+        model_field
+        for model_field in model._meta.concrete_fields
+        if not model_field.primary_key
+        and model_field.name not in coordination_field_names
+        and model_field.name != owner_field_name
+    )
+
+
+@cache
+def _domain_fields_for(
+    model: type[UniverseDurableWork],
+    owner_field_name: str | None,
+    input_fields: tuple[str, ...] | None,
+) -> tuple[models.Field[Any, Any], ...]:
+    application_fields = _application_fields_for(model, owner_field_name)
+    if input_fields is None:
+        return application_fields
+    return tuple(field for field in application_fields if field.name in input_fields)

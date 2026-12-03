@@ -44,7 +44,11 @@ def test_completed_progress_shares_only_the_opted_in_completion_write(
     assert work.delivered == ["a", "b"] and work.product_status == "a,b"
     assert SendChunk.accepted_by_work[work.pk] == ["a", "b"]
     assert len(SendChunk.calls) == 1
-    progress_writes = [q["sql"] for q in queries if q["sql"].startswith("UPDATE") and '"bulk_progress" =' in q["sql"]]
+    progress_writes = [
+        q["sql"]
+        for q in queries
+        if '"bulk_progress" =' in q["sql"] and (q["sql"].startswith("UPDATE") or "UPDATE " in q["sql"])
+    ]
     assert len(progress_writes) == 1
     assert ('"state" =' in progress_writes[0]) is enabled
 

@@ -212,10 +212,14 @@ def test_revision_is_rechecked_under_admission_lock(queued: bool) -> None:
             context: dict[str, Any],
         ) -> object:
             nonlocal replaced
-            if not replaced and "FOR UPDATE" in sql and PrimitiveWork._meta.db_table in sql:
+            if (
+                not replaced
+                and ("FOR UPDATE" in sql or sql.startswith("UPDATE "))
+                and PrimitiveWork._meta.db_table in sql
+            ):
                 replaced = True
                 # Real competing producer commits after execute_now's read,
-                # before its claim SELECT acquires the row lock.
+                # before its claim statement acquires the row lock.
                 pool.submit(replace).result(timeout=10)
             return execute(sql, params, many, context)
 

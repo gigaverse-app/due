@@ -6,7 +6,8 @@ See docs/architecture.md for Due's guarantees and integration boundaries.
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cache, cached_property
+from typing import Any
 
 from django.db import models
 from pydantic import JsonValue, TypeAdapter
@@ -115,13 +116,18 @@ class CanonicalAppliedEffectEvidenceStore[ResultT, PayloadT](AppliedEffectEviden
         return self.decode(self.model.objects.values_list("result", flat=True).get(attempt=attempt))
 
 
+@cache
+def _result_type_adapter(result_type: type[Any]) -> TypeAdapter[Any]:
+    return TypeAdapter(result_type)
+
+
 @dataclass(frozen=True)
 class JsonAppliedEffectEvidenceStore[ResultT](CanonicalAppliedEffectEvidenceStore[ResultT, JsonValue]):
     result_type: type[ResultT]
 
     @cached_property
     def adapter(self) -> TypeAdapter[ResultT]:
-        return TypeAdapter(self.result_type)
+        return _result_type_adapter(self.result_type)
 
     def encode(self, result: ResultT) -> JsonValue:
         return self.adapter.dump_python(self.adapter.validate_python(result), mode="json")

@@ -91,6 +91,6 @@ def test_routing_uses_canonical_evidence_and_settlement_reloads_newer_receipts(
     assert BatchOperation.accepted == ["a", "b", "c"]
     assert not attempts_for(work).filter(repair_pending=True).exists()
     assert not BatchReceipt.objects.filter(settlement_pending=True).exists()
-    # Claim, attempt, both receipt commits, then completion. A genuinely older
+    # Autocommit claim, then attempt, both receipt commits, and completion. A genuinely older
     # partial hint additionally settles progress under its fresh locks first.
-    assert sum(q["sql"] == "COMMIT" for q in queries) == (5 if late_receipt == "before_reply" else 6)
+    assert sum(q["sql"] == "COMMIT" for q in queries) == (4 if late_receipt == "before_reply" else 5)

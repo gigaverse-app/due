@@ -196,6 +196,15 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         self, claim: WorkClaim[WorkT], *, renew_for: timedelta | None = None
     ) -> tuple[EffectAttempt, Callable[[WorkT], ResultT | AppliedEffectEvidence[ResultT]]]:
         """One owner for crossing identity, initial evidence and the started hook."""
+        if inherits_unchanged(
+            type(self),
+            DurableExternalOperation,
+            "_before_attempt_commits",
+            "finalize_started",
+            "_initial_effect_receipt",
+        ):
+            attempt = record_effect_attempt(claim, renew_for=renew_for)
+            return attempt, self.perform_effect
         perform = self.perform_effect
 
         def before_commit(work: WorkT, attempt: EffectAttempt) -> None:
@@ -284,6 +293,17 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
     ) -> ResultT | None:
         """Commit validated evidence; a bulk receipt may still leave members unknown."""
         require_autocommit()
+        fast_recorder = getattr(self.evidence_store, "_record_inline_fast", None)
+        if (
+            fast_recorder is not None
+            and attempt.work_model == self.model._meta.label_lower
+            and attempt.outcome == EffectAttemptOutcome.UNKNOWN
+            and attempt.receipt is not None
+            and inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence")
+        ):
+            fast = fast_recorder(attempt, result, complete=complete)
+            if fast is not None:
+                return fast
         with transaction.atomic():
             # Evidence lock precedes its domain receipt, consistently for normal
             # and late writers. Product settlement is a separate transaction.

@@ -29,8 +29,8 @@ def test_diagnostics_commit_with_the_canonical_result_in_one_update(composed_inl
     assert SendChunk.accepted_by_work[work.pk] == ["a", "b"]
     assert attempt.receipt is not None
     assert attempt.receipt["diagnostics"] == diagnostics
-    writes = [q["sql"] for q in queries if q["sql"].startswith(f'UPDATE "{EffectAttempt._meta.db_table}"')]
-    # Canonical receipt/outcome, then settlement markers. No diagnostics-only write.
+    writes = [q["sql"] for q in queries if f'UPDATE "{EffectAttempt._meta.db_table}"' in q["sql"]]
+    # Canonical receipt/outcome (including diagnostics), then settlement marker folded into completion.
     assert len(writes) == 2
     assert '"diagnostics"' in writes[0] and '"result"' in writes[0]
 
@@ -84,3 +84,28 @@ def test_failed_receipt_write_does_not_commit_diagnostics_separately(composed_in
     assert attempt.receipt is not None
     assert attempt.receipt["diagnostics"] == {"new": True}
     assert SendChunk.calls == [(work.pk, ("a", "b"))]
+
+
+def test_inline_receipt_fast_path_falls_back_when_concurrent_update_mutates_receipt(composed_inline_chunk, monkeypatch):
+    operation = composed_inline_chunk
+    work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
+    send = SendChunk.send_batch
+
+    def send_with_concurrent_partial_webhook(self, current, batch, payload):
+        # Concurrent webhook records "a" + diagnostics before our worker's inline receipt UPDATE runs.
+        attempt = attempts_for(current).get()
+        operation.record_applied_effect_evidence(
+            attempt, BulkResult(items=result("a").items, diagnostics={"webhook": True})
+        )
+        send(self, current, batch, payload)
+        return result("b")
+
+    monkeypatch.setattr(SendChunk, "send_batch", send_with_concurrent_partial_webhook)
+    assert operation.attempt_execution(work.pk)
+    work.refresh_from_db()
+    attempt = attempts_for(work).get()
+    assert work.state == DurableWorkState.SUCCEEDED
+    assert work.delivered == ["a", "b"]
+    assert attempt.receipt is not None
+    assert attempt.receipt["diagnostics"] == {"webhook": True}
+    assert not attempt.repair_pending
