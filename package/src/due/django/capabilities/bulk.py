@@ -829,7 +829,8 @@ class DurableBulkExternalOperation[
     def finalize_batch_is_noop(self, work: WorkT, result: BulkResult[ResultT]) -> bool:
         """Whether finalization is inert given this result and the projected concrete work fields.
 
-        Overrides must be read-only and use only these in-memory inputs.
+        Overrides must be read-only. They may also inspect execution-local context
+        that stays stable through settlement.
         """
         return _is_noop_callable(type(self).finalize_batch)
 
