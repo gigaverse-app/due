@@ -139,7 +139,7 @@ def self_work_examples(capability: SendChunk, fixture: str) -> EffectExamples:
                 "A fixed batch refuses new inputs; no desired revision can supersede its captured membership."
             ),
             ConvergenceFamily.IN_FLIGHT: NotApplicable(
-                "This immutable cohort has no competing desired-state writer; receipt actors are covered by evidence confluence."
+                "This fixed cohort has no desired revision or retirement operation to interleave with delivery."
             ),
         },
         admission_not_applicable="The producer inserts business intent and coordination in one row; the rollback control proves they cannot split.",

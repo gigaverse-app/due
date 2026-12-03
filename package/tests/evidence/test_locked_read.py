@@ -13,6 +13,7 @@ from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutc
 from due.django.runtime.coordination import accept_delivery, claim_work, complete_work, renew_work
 from due.django.testing import make_due
 from tests.harness.primitive import isolated_primitive_fixture as isolated_primitive_fixture
+from tests.harness.primitive import record
 from tests.harness.self_work import inline_chunk_environment as inline_chunk_environment
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -102,3 +103,10 @@ def test_locked_read_survives_a_newer_schema_with_an_unmodeled_column():
     finally:
         with connection.cursor() as cursor:
             cursor.execute(f"ALTER TABLE {table} DROP COLUMN work_identity")
+
+
+@pytest.mark.usefixtures("isolated_primitive")
+def test_claim_routes_to_writer():
+    work = record()
+    with override_settings(DATABASE_ROUTERS=[RejectReplicaRead()]):
+        assert claim_work(type(work), work.pk, lease_duration=timedelta(minutes=5))
