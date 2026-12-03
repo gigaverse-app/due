@@ -14,7 +14,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID, uuid4
 
-from django.db import connection, connections, models, transaction
+from django.core.exceptions import EmptyResultSet
+from django.db import DEFAULT_DB_ALIAS, connection, connections, models, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import Count, F, Min, Q, QuerySet
 from django.db.models.functions import Now
@@ -29,8 +30,22 @@ from due.django.models import (
     TERMINAL_WORK_STATES,
     DurableWork,
     DurableWorkState,
+    EffectAttempt,
 )
 from due.django.runtime._delivery import dispatch_recovery_page as _dispatch_recovery_page
+from due.django.runtime._sql import (
+    accept_delivery_eligible_sql,
+    accept_delivery_sql,
+    claim_work_eligible_sql,
+    claim_work_sql,
+    has_standard_model_loader,
+    hydrate_row,
+    locked_row_sql,
+    model_sql_meta,
+    renew_work_sql,
+    save_single_completion,
+    write_db_alias,
+)
 from due.django.runtime.counters import saturating_increment
 from due.django.runtime.metrics import (
     DurableWorkOperation,
@@ -41,6 +56,7 @@ from due.django.runtime.metrics import (
     record_work_operation,
 )
 from due.django.runtime.recovery_pass import RecoveryPass, recovery_pass_for
+from due.django.runtime.settlement_writes import can_combine_saves, is_combining_receipt_writes
 from due.errors import WorkDeferredError, WorkFailureDisposition, provider_wait_delay
 
 if TYPE_CHECKING:
@@ -113,6 +129,7 @@ class _PreparedWorkUpdates:
     """
 
     fields: tuple[str, ...]
+    clear_inline_attempt_id: UUID | None = None
 
 
 class ClaimFusion(StrEnum):
@@ -195,7 +212,7 @@ class WorkClaim[ClaimedWorkT: DurableWork]:
             "attempt_count": self.uncommitted.attempt_count,
         }
 
-    def locked_work(self) -> ClaimedWorkT | None:
+    def locked_work(self, *, renew_for: timedelta | None = None) -> ClaimedWorkT | None:
         """Read current ownership without rebuilding a fixed ORM query.
 
         Custom managers and multi-table models keep their ordinary query path.
@@ -203,46 +220,69 @@ class WorkClaim[ClaimedWorkT: DurableWork]:
         """
         manager = self.model.objects
         if type(manager) is not models.Manager or self.model._meta.parents:
+            if renew_for is not None:
+                raise ValueError("combined renewal requires a plain work table")
             return self.owned_work().select_for_update().first()
-        return locked_row(manager, self._authority(), subject="work")
+        row = locked_row(manager, self._authority(), subject="work", renew_for=renew_for)
+        if renew_for is not None:
+            if row is None:
+                _record_renewal(self.model, False)
+            else:
+                transaction.on_commit(partial(_record_renewal, self.model, True))
+        return row
 
 
 def locked_row[RowT: models.Model](
-    manager: models.Manager[RowT], lookup: Mapping[str, object], *, subject: str
+    manager: models.Manager[RowT], lookup: Mapping[str, object], *, subject: str, renew_for: timedelta | None = None
 ) -> RowT | None:
-    """Lock and read the one row matching exact column equalities, without query compilation.
+    """Lock and hydrate one row matching exact column equalities, optionally renewing its lease.
 
-    This is always a database read, never a cached row. RawQuerySet retains
-    field conversion, from_db and model init signals. Locking uses the
-    manager's write routing and requires the caller's transaction. Callers own
-    the decision that the manager's plain table read is the authoritative
-    visibility; custom managers and multi-table models must use the ORM.
+    This is always a database read, never a cached row. Direct hydration retains
+    Django field conversion, from_db and model init signals while keeping the
+    SQL static for prepared statement reuse. Locking uses the manager's write
+    routing and requires the caller's transaction. Callers own the decision that
+    the manager's plain table read is the authoritative visibility; custom
+    managers and multi-table models must use the ORM.
     """
     model = manager.model
     alias = manager.select_for_update().db
     db = connections[alias]
     if not db.in_atomic_block:
         raise transaction.TransactionManagementError(f"{subject} locking requires a transaction")
-    quote = db.ops.quote_name
-    # Select only this worker's known fields. A newer deployment may have
-    # added columns that an older Django model must not treat as annotations.
-    columns = ", ".join(quote(cast(str, field.column)) for field in model._meta.concrete_fields)
-    predicates = []
-    for name in lookup:
-        column = model._meta.pk if name == "pk" else model._meta.get_field(name)
-        assert isinstance(column, models.Field)
-        predicates.append(f"{quote(cast(str, column.column))} = %s")
-    predicate = " AND ".join(predicates)
-    # Identifiers come from the model; every value is a bound parameter, and
-    # FOR UPDATE retains serialization with late writers.
-    rows = list(
-        manager.raw(
-            f"SELECT {columns} FROM {quote(model._meta.db_table)} WHERE {predicate} FOR UPDATE",
-            list(lookup.values()),
-            using=alias,
+    params: list[Any] = list(lookup.values())
+    if renew_for is None:
+        sql = locked_row_sql(model, alias, tuple(lookup))
+    else:
+        meta = model_sql_meta(model, alias)
+        predicates = []
+        for name in lookup:
+            col = meta.quoted_columns_by_name.get(name)
+            if col is None:
+                field_obj = model._meta.get_field(name)
+                assert isinstance(field_obj, models.Field)
+                col = db.ops.quote_name(cast(str, field_obj.column))
+            predicates.append(f"{col} = %s")
+        predicate = " AND ".join(predicates)
+        # The renewal UPDATE acquires the lock and returns the fresh inputs.
+        # Both assignments use statement start, so lock wait consumes the lease.
+        compiler = manager.all().query.get_compiler(using=alias)
+        clock, clock_params = compiler.compile(_database_statement_clock())
+        expiry = meta.quoted_columns_by_name["lease_expires_at"]
+        updated = meta.quoted_columns_by_name["updated_at"]
+        sql = (
+            f"UPDATE {meta.table} SET {expiry} = {clock} + %s, {updated} = {clock} "
+            f"WHERE {predicate} RETURNING {meta.columns_sql}"
         )
-    )
-    return rows[0] if rows else None
+        params = [*clock_params, renew_for, *clock_params, *params]
+    if not has_standard_model_loader(model):
+        rows = list(manager.raw(sql, params, using=alias))
+        return rows[0] if rows else None
+    with db.cursor() as cursor:
+        # Identifiers come from cached model metadata; every value is a bound
+        # parameter, and FOR UPDATE / UPDATE retains serialization with late writers.
+        cursor.execute(sql, params)
+        row = cursor.fetchone()
+    return None if row is None else hydrate_row(model, db, row, alias)
 
 
 class WorkOwnershipLost(RuntimeError):
@@ -304,6 +344,24 @@ class WorkExecutionContext[ClaimedWorkT: DurableWork]:
     )
 
     @contextmanager
+    def _effect_entry(self) -> Iterator[timedelta | None]:
+        """Pass renewal to the attempt writer when it can acquire the first lock."""
+        model = self.claim.model
+        if (
+            type(self) is WorkExecutionContext
+            and model.work_owner_field is None
+            and type(model.objects) is models.Manager
+            and not model._meta.parents
+            and write_db_alias(model) == DEFAULT_DB_ALIAS
+        ):
+            yield self.lease_duration
+        else:
+            # A separate owner lock may wait. Start the existing lease clock before
+            # that wait, and preserve overridden entry guards and manager visibility.
+            with self.external_call():
+                yield None
+
+    @contextmanager
     def external_call(self) -> Iterator[None]:
         """
         Check and renew before ordinary provider calls inside this block.
@@ -344,7 +402,7 @@ def _read_database_clock(exists: QuerySet | None = None) -> ClockReading:
     No predicate, evidence or timestamp is cached. The statement-stable
     ``_database_statement_clock`` is a different instant and stays separate.
     """
-    if exists is not None and exists.db != connection.alias:
+    if exists is not None and exists.db != DEFAULT_DB_ALIAS:
         # A custom evidence router keeps its existing cross-database behavior.
         return _read_database_clock()[0], exists.exists()
     sql, params = "SELECT clock_timestamp()", None
@@ -367,9 +425,24 @@ def _read_database_clock(exists: QuerySet | None = None) -> ClockReading:
     return value, matched
 
 
+_default_read_database_clock = _read_database_clock
+
+
 def _database_statement_clock() -> models.Expression:
     """One statement-stable database time, replaceable by the public test clock."""
     return Now()
+
+
+def _resolve_statement_clock(now: NowFn) -> tuple[bool, datetime | None]:
+    """Sample the statement clock once: returns (use_pg_now, concrete_datetime_or_None)."""
+    if now is not database_now:
+        return False, now()
+    expr = _database_statement_clock()
+    if type(expr) is Now:
+        return True, None
+    if isinstance(expr, models.Value) and isinstance(expr.value, datetime):
+        return False, expr.value
+    return False, None
 
 
 def statement_time(now: NowFn) -> datetime:
@@ -416,6 +489,18 @@ def claim_work[WorkT: DurableWork](
     stalled worker from adopting a successor's fencing token. Synchronous
     callers' expected revision is checked here before any claim mutation.
     """
+    if can_combine_saves(model) and has_standard_model_loader(model):
+        claimed = _claim_work_fast(
+            model,
+            work_id,
+            lease_duration=lease_duration,
+            now=now,
+            queued=queued,
+            expected_revision=expected_revision,
+            eligibility=eligibility,
+        )
+        if claimed is not _USE_FALLBACK:
+            return cast(WorkClaim[WorkT] | None, claimed)
 
     with transaction.atomic():
         work = _select_claimable(model, work_id, now=now, expected_revision=expected_revision, eligibility=eligibility)
@@ -431,6 +516,87 @@ def claim_work[WorkT: DurableWork](
         model._meta.label_lower,
         DurableWorkOperation.CLAIMED,
     )
+    return WorkClaim(
+        work=work,
+        token=work.fencing_token,
+        claim_generation=work.claim_generation,
+        desired_revision=work.desired_revision,
+    )
+
+
+_USE_FALLBACK = object()
+
+
+def _compile_eligible_candidate_sql(candidates: QuerySet[Any], alias: str) -> tuple[str, list[Any]] | None:
+    """Compile a 1-row eligible-pk subquery; returns None when the filter is statically empty."""
+    try:
+        sql, params = candidates.values_list("pk", flat=True)[:1].query.get_compiler(using=alias).as_sql()
+    except EmptyResultSet:
+        return None
+    return sql, list(params)
+
+
+def _claim_work_fast[WorkT: DurableWork](
+    model: type[WorkT],
+    work_id: WorkId,
+    *,
+    lease_duration: timedelta,
+    now: NowFn,
+    queued: bool,
+    expected_revision: int | None,
+    eligibility: ExecutionEligibility | None,
+) -> WorkClaim[WorkT] | None | object:
+    """Single-statement atomic claim via UPDATE ... RETURNING (or WITH candidate CTE)."""
+    needs_time = eligibility is not None and eligibility.requires_time
+    if needs_time:
+        use_now, claimed_at = False, now()
+    else:
+        use_now, claimed_at = _resolve_statement_clock(now)
+        if not use_now and claimed_at is None:
+            return _USE_FALLBACK
+
+    alias = write_db_alias(model)
+    db = connections[alias]
+    target_state = DurableWorkState.QUEUED.value if queued else DurableWorkState.CLAIMED.value
+    token = uuid4()
+
+    if eligibility is None:
+        sql = claim_work_sql(model, alias, expected_revision is not None, use_now)
+        params: list[Any]
+        if use_now:
+            params = [target_state, token, lease_duration, work_id]
+        else:
+            assert claimed_at is not None
+            params = [target_state, token, claimed_at + lease_duration, claimed_at, work_id, claimed_at]
+        if expected_revision is not None:
+            params.append(expected_revision)
+    else:
+        selection_time: models.Expression = Now() if use_now else models.Value(claimed_at)
+        candidates = model.objects.filter(pk=work_id, state__in=CLAIMABLE_STATES, available_at__lte=selection_time)
+        if expected_revision is not None:
+            candidates = candidates.filter(desired_revision=expected_revision)
+        candidates = eligibility.filter(candidates, now=claimed_at)
+        compiled = _compile_eligible_candidate_sql(candidates, alias)
+        if compiled is None:
+            record_work_operation(model._meta.label_lower, DurableWorkOperation.CLAIM_MISSED)
+            return None
+        candidate_sql, candidate_params = compiled
+        sql = claim_work_eligible_sql(model, alias, candidate_sql, use_now)
+        params = [*candidate_params, target_state, token]
+        if use_now:
+            params.append(lease_duration)
+        else:
+            assert claimed_at is not None
+            params.extend((claimed_at + lease_duration, claimed_at))
+
+    with db.cursor() as cursor:
+        cursor.execute(sql, params)
+        row = cursor.fetchone()
+    if row is None:
+        record_work_operation(model._meta.label_lower, DurableWorkOperation.CLAIM_MISSED)
+        return None
+    work = hydrate_row(model, db, row, alias)
+    record_work_operation(model._meta.label_lower, DurableWorkOperation.CLAIMED)
     return WorkClaim(
         work=work,
         token=work.fencing_token,
@@ -505,17 +671,41 @@ def renew_work[WorkT: DurableWork](
     # the row lock. Keep that wait inside the lease, and use the same instant
     # for both fields, without a separate clock round trip. Explicit clocks
     # retain their callable contract; use_database_clock controls both paths.
-    renewed_at = statement_time(now)
+    if can_combine_saves(claim.model):
+        use_now, renewed_at = _resolve_statement_clock(now)
+        if use_now or renewed_at is not None:
+            alias = write_db_alias(claim.model)
+            db = connections[alias]
+            sql = renew_work_sql(claim.model, alias, use_now)
+            stored = claim.uncommitted
+            state = DurableWorkState.CLAIMED.value if stored is None else stored.state
+            token = claim.token if stored is None else stored.token
+            params: list[Any]
+            if use_now:
+                params = [lease_duration, claim.work_id, state, token, claim.desired_revision]
+            else:
+                assert renewed_at is not None
+                params = [renewed_at + lease_duration, renewed_at, claim.work_id, state, token, claim.desired_revision]
+            with db.cursor() as cursor:
+                cursor.execute(sql, params)
+                renewed = cursor.rowcount == 1
+            _record_renewal(claim.model, renewed)
+            return renewed
+    renewed_at_expr = statement_time(now)
     updated = claim.owned_work().update(
-        lease_expires_at=renewed_at + lease_duration,
-        updated_at=renewed_at,
+        lease_expires_at=renewed_at_expr + lease_duration,
+        updated_at=renewed_at_expr,
     )
     renewed = updated == 1
-    record_work_operation(
-        claim.model._meta.label_lower,
-        (DurableWorkOperation.RENEWED if renewed else DurableWorkOperation.OWNERSHIP_LOST),
-    )
+    _record_renewal(claim.model, renewed)
     return renewed
+
+
+def _record_renewal(model: type[DurableWork], renewed: bool) -> None:
+    record_work_operation(
+        model._meta.label_lower,
+        DurableWorkOperation.RENEWED if renewed else DurableWorkOperation.OWNERSHIP_LOST,
+    )
 
 
 def reopen_locked_work[WorkT: DurableWork](current: WorkT, *, available_at: datetime, reason: str) -> None:
@@ -605,22 +795,49 @@ class _WorkCompletion[WorkT: DurableWork]:
     now: NowFn = database_now
 
     def settle(self, current: WorkT) -> None:
-        fields = self.prepare_changes(current)
-        current.save(update_fields=fields)
-        finalize_locked_completion(current, finalize=self.finalize)
+        fields, clear_attempt_id = self._prepare_with_receipt_hint(current)
+        cleared_in_save = False
+        model: type[DurableWork] = type(current)
+        if can_combine_saves(model) and write_db_alias(model) == DEFAULT_DB_ALIAS:
+            attempt_id = (
+                clear_attempt_id
+                if clear_attempt_id is not None
+                and not is_combining_receipt_writes()
+                and can_combine_saves(EffectAttempt)
+                and write_db_alias(EffectAttempt) == DEFAULT_DB_ALIAS
+                else None
+            )
+            if save_single_completion(
+                current,
+                fields,
+                clear_attempt_id=attempt_id,
+                attempt_table=EffectAttempt._meta.db_table if attempt_id is not None else None,
+            ):
+                cleared_in_save = attempt_id is not None
+            else:
+                current.save(update_fields=fields)
+        else:
+            current.save(update_fields=fields)
+        finalize_locked_completion(current, finalize=None if cleared_in_save else self.finalize)
 
-    def prepare_changes(self, current: WorkT) -> list[str]:
+    def _prepare_with_receipt_hint(self, current: WorkT) -> tuple[list[str], UUID | None]:
         prepared = finalize_under_fence(current, self.prepare) if self.prepare is not None else None
+        prepared_updates = prepared if isinstance(prepared, _PreparedWorkUpdates) else None
         fields = prepare_locked_completion(
             current,
             revision=self.claim.desired_revision,
             now=self.now,
-            prepared=prepared if isinstance(prepared, _PreparedWorkUpdates) else None,
+            prepared=prepared_updates,
         )
         # A fused claim records its bookkeeping in this same save.
         for name, value in self.claim.unrecorded_fields().items():
             setattr(current, name, value)
             fields.append(name)
+        clear_attempt_id = prepared_updates.clear_inline_attempt_id if prepared_updates is not None else None
+        return fields, clear_attempt_id
+
+    def prepare_changes(self, current: WorkT) -> list[str]:
+        fields, _ = self._prepare_with_receipt_hint(current)
         return fields
 
     def complete(self) -> bool:
@@ -1294,6 +1511,18 @@ def accept_delivery[WorkT: DurableWork](
     eligibility: ExecutionEligibility | None = None,
 ) -> WorkClaim[WorkT] | None:
     """A duplicated broker message cannot start a second executor."""
+    if can_combine_saves(model) and has_standard_model_loader(model):
+        accepted = _accept_delivery_fast(
+            model,
+            work_id,
+            token,
+            lease_duration=lease_duration,
+            expected_revision=expected_revision,
+            eligibility=eligibility,
+        )
+        if accepted is not _USE_FALLBACK:
+            return cast(WorkClaim[WorkT] | None, accepted)
+
     with transaction.atomic():
         work = (
             model.objects.select_for_update()
@@ -1322,6 +1551,64 @@ def accept_delivery[WorkT: DurableWork](
         work.state = DurableWorkState.CLAIMED
         work.lease_expires_at = accepted_at + lease_duration
         work.save(update_fields=["state", "lease_expires_at", "updated_at"])
+    return WorkClaim(work, token, work.claim_generation, work.desired_revision)
+
+
+def _accept_delivery_fast[WorkT: DurableWork](
+    model: type[WorkT],
+    work_id: WorkId,
+    token: UUID,
+    *,
+    lease_duration: timedelta,
+    expected_revision: int | None,
+    eligibility: ExecutionEligibility | None,
+) -> WorkClaim[WorkT] | None | object:
+    """Single-statement QUEUED -> CLAIMED acceptance; falls back to revoke ineligible reservations."""
+    needs_time = eligibility is not None and eligibility.requires_time
+    if needs_time:
+        use_now, accepted_at = False, database_now()
+    else:
+        use_now, accepted_at = _resolve_statement_clock(database_now)
+        if not use_now and accepted_at is None:
+            return _USE_FALLBACK
+
+    alias = write_db_alias(model)
+    db = connections[alias]
+    if eligibility is None:
+        sql = accept_delivery_sql(model, alias, expected_revision is not None, use_now)
+        params: list[Any]
+        if use_now:
+            params = [lease_duration, work_id, token]
+        else:
+            assert accepted_at is not None
+            params = [accepted_at + lease_duration, accepted_at, work_id, token]
+        if expected_revision is not None:
+            params.append(expected_revision)
+    else:
+        candidates = model.objects.filter(pk=work_id, state=DurableWorkState.QUEUED, fencing_token=token)
+        if expected_revision is not None:
+            candidates = candidates.filter(desired_revision=expected_revision)
+        candidates = eligibility.filter(candidates, now=accepted_at)
+        compiled = _compile_eligible_candidate_sql(candidates, alias)
+        if compiled is None:
+            return _USE_FALLBACK
+        candidate_sql, candidate_params = compiled
+        sql = accept_delivery_eligible_sql(model, alias, candidate_sql, use_now)
+        params = [*candidate_params]
+        if use_now:
+            params.append(lease_duration)
+        else:
+            assert accepted_at is not None
+            params.extend((accepted_at + lease_duration, accepted_at))
+
+    with db.cursor() as cursor:
+        cursor.execute(sql, params)
+        row = cursor.fetchone()
+    if row is None:
+        # With an eligibility gate, a miss may be an ineligible QUEUED row that
+        # must be revoked back to READY under the locked fallback path.
+        return _USE_FALLBACK if eligibility is not None else None
+    work = hydrate_row(model, db, row, alias)
     return WorkClaim(work, token, work.claim_generation, work.desired_revision)
 
 

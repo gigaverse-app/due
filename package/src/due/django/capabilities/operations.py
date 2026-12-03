@@ -193,9 +193,18 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         return self._record_crossing(claim)[0]
 
     def _record_crossing(
-        self, claim: WorkClaim[WorkT]
+        self, claim: WorkClaim[WorkT], *, renew_for: timedelta | None = None
     ) -> tuple[EffectAttempt, Callable[[WorkT], ResultT | AppliedEffectEvidence[ResultT]]]:
         """One owner for crossing identity, initial evidence and the started hook."""
+        if inherits_unchanged(
+            type(self),
+            DurableExternalOperation,
+            "_before_attempt_commits",
+            "finalize_started",
+            "_initial_effect_receipt",
+        ):
+            attempt = record_effect_attempt(claim, renew_for=renew_for)
+            return attempt, self.perform_effect
         perform = self.perform_effect
 
         def before_commit(work: WorkT, attempt: EffectAttempt) -> None:
@@ -203,7 +212,7 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
             perform = self._before_attempt_commits(work, attempt)
 
         attempt = record_effect_attempt(
-            claim, before_commit=before_commit, initial_receipt=self._initial_effect_receipt
+            claim, before_commit=before_commit, initial_receipt=self._initial_effect_receipt, renew_for=renew_for
         )
         # The callable is invocation-local and cannot escape a failed commit.
         # Scalar operations use their ordinary hook; bulk binds immutable members.
@@ -217,8 +226,8 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
         self, work: WorkT, context: WorkExecutionContext[WorkT]
     ) -> tuple[EffectAttempt, ResultT | None]:
         """Run the scalar crossing and retain evidence already read by its writer."""
-        with context.external_call():
-            attempt, perform = self._record_crossing(context.claim)
+        with context._effect_entry() as renew_for:
+            attempt, perform = self._record_crossing(context.claim, renew_for=renew_for)
             try:
                 result = effect_result(perform(work))
             except EffectNotAppliedError as rejection:
@@ -284,6 +293,17 @@ class DurableExternalOperation[OwnerT: models.Model, WorkT: ExternalOperationWor
     ) -> ResultT | None:
         """Commit validated evidence; a bulk receipt may still leave members unknown."""
         require_autocommit()
+        fast_recorder = getattr(self.evidence_store, "_record_inline_fast", None)
+        if (
+            fast_recorder is not None
+            and attempt.work_model == self.model._meta.label_lower
+            and attempt.outcome == EffectAttemptOutcome.UNKNOWN
+            and attempt.receipt is not None
+            and inherits_unchanged(type(self), DurableExternalOperation, "validate_applied_effect_evidence")
+        ):
+            fast = fast_recorder(attempt, result, complete=complete)
+            if fast is not None:
+                return fast
         with transaction.atomic():
             # Evidence lock precedes its domain receipt, consistently for normal
             # and late writers. Product settlement is a separate transaction.

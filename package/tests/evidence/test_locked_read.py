@@ -1,6 +1,6 @@
 """Fixed attempt reads retain ORM conversion, routing and transaction boundaries."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid7
 
 import pytest
@@ -8,8 +8,12 @@ from django.db import connection, transaction
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
-from due.django.evidence.attempts import locked_effect_attempt
-from due.django.models import EffectAttempt
+from due.django.evidence.attempts import locked_effect_attempt, observe_effect_outcome, record_effect_attempt
+from due.django.models import DurableWorkState, EffectAttempt, EffectAttemptOutcome
+from due.django.runtime.coordination import accept_delivery, claim_work, complete_work, renew_work
+from due.django.testing import make_due
+from tests.harness.primitive import isolated_primitive_fixture as isolated_primitive_fixture
+from tests.harness.self_work import inline_chunk_environment as inline_chunk_environment
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -55,6 +59,35 @@ def test_locked_read_uses_primary_write_routing():
     attempt = EffectAttempt.objects.create(work_model="tests.work", work_id=18, claim_token=uuid7(), desired_revision=1)
     with override_settings(DATABASE_ROUTERS=[RejectReplicaRead()]), transaction.atomic():
         assert locked_effect_attempt(attempt.pk).pk == attempt.pk
+
+
+def test_coordination_writes_use_primary_write_routing(inline_chunk):
+    """Fast claim, accept, renew, attempt, observe, complete, and inline bulk never consult db_for_read."""
+    direct = inline_chunk.model.objects.create(universe="acme", bulk_keys=["a"])
+    queued = inline_chunk.model.objects.create(universe="acme", bulk_keys=["b"])
+    executed = inline_chunk.model.objects.create(universe="acme", bulk_keys=["c"])
+    for work in (direct, queued, executed):
+        make_due(work)
+
+    with override_settings(DATABASE_ROUTERS=[RejectReplicaRead()]):
+        claim = claim_work(inline_chunk.model, direct.pk, lease_duration=timedelta(minutes=1))
+        assert claim is not None
+        assert renew_work(claim, lease_duration=timedelta(minutes=1))
+        attempt = record_effect_attempt(claim, renew_for=timedelta(minutes=1))
+        observe_effect_outcome(attempt, EffectAttemptOutcome.APPLIED)
+        assert complete_work(claim)
+
+        reserved = claim_work(inline_chunk.model, queued.pk, lease_duration=timedelta(minutes=1), queued=True)
+        assert reserved is not None
+        accepted = accept_delivery(inline_chunk.model, queued.pk, reserved.token, lease_duration=timedelta(minutes=1))
+        assert accepted is not None
+        assert complete_work(accepted)
+
+        assert inline_chunk.attempt_execution(executed.pk)
+
+    for work in (direct, queued, executed):
+        work.refresh_from_db()
+        assert work.state == DurableWorkState.SUCCEEDED
 
 
 def test_locked_read_survives_a_newer_schema_with_an_unmodeled_column():

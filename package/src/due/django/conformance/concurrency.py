@@ -132,6 +132,8 @@ def assert_competing_deliveries[W: UniverseDurableWork, ResultT, ObservationT](
         nonlocal arrivals
         reached = False
 
+        work_table = capability.model._meta.db_table
+
         def synchronize(
             execute: Callable[[str, Any, bool, dict[str, Any]], Any],
             sql: str,
@@ -140,7 +142,10 @@ def assert_competing_deliveries[W: UniverseDurableWork, ResultT, ObservationT](
             context: dict[str, Any],
         ) -> Any:
             nonlocal reached, arrivals
-            if not reached and leading_keyword(sql) == "SELECT" and locked_tables(sql):
+            keyword = leading_keyword(sql)
+            if not reached and (
+                (keyword == "SELECT" and locked_tables(sql)) or (keyword in ("UPDATE", "WITH") and work_table in sql)
+            ):
                 reached = True
                 with counts_lock:
                     arrivals += 1

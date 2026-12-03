@@ -30,7 +30,7 @@ class ReceiptSnapshot:
 
 
 @contextmanager
-def lost_handoff(capability: SendChunk) -> Iterator[ConvergentWrite]:
+def lost_handoff(capability: SendChunk, *, before_entry_commit: bool = False) -> Iterator[ConvergentWrite]:
     with WorkTableDelivery(capability).session() as delivery:
 
         def observe(identity: UUID) -> ReceiptSnapshot:
@@ -45,22 +45,26 @@ def lost_handoff(capability: SendChunk) -> Iterator[ConvergentWrite]:
             # ARRANGE real product intent. Production owns claims and receipt writes.
             work = capability.model.objects.create(universe="acme", bulk_keys=["a", "b"])
             make_due(work)
-            original = SendChunk.apply
+            boundary = "finalize_started" if before_entry_commit else "apply"
+            original = getattr(SendChunk, boundary)
 
-            def interrupt(instance, current, context):
-                outcome = original(instance, current, context)
+            def interrupt(instance, current, *args):
+                outcome = original(instance, current, *args)
                 if crash:
-                    # FAULT: the committed receipt survives, the entire context is lost.
-                    raise WorkerDied("lost committed evidence handoff")
+                    # FAULT: death inside entry rolls back the attempt. After apply, the receipt survives.
+                    raise WorkerDied(f"worker stopped after {boundary}")
                 return outcome
 
             # EXTERNAL SEAM: SendChunk records actual provider calls independently.
-            with patch.object(SendChunk, "apply", interrupt):
+            with patch.object(SendChunk, boundary, interrupt):
                 try:
                     capability.attempt_execution(work.pk)
                 except WorkerDied:
                     pass
-            return observe(work.pk)
+            snapshot = observe(work.pk)
+            if crash and before_entry_commit:
+                assert not snapshot.accepted and not snapshot.delivered
+            return snapshot
 
         def recover(state: ReceiptSnapshot) -> ReceiptSnapshot:
             # REAL PRODUCTION: registered recovery, without the interrupted context.
@@ -68,7 +72,7 @@ def lost_handoff(capability: SendChunk) -> Iterator[ConvergentWrite]:
             return observe(state.identity)
 
         yield ConvergentWrite(
-            name="lost committed evidence handoff",
+            name="uncommitted entry" if before_entry_commit else "lost committed evidence handoff",
             settled_state=partial(make, crash=False),
             unsettled_state=partial(make, crash=True),
             apply_evidence=recover,
@@ -76,17 +80,22 @@ def lost_handoff(capability: SendChunk) -> Iterator[ConvergentWrite]:
         )
 
 
-def prove_lost_handoff(capability: SendChunk) -> None:
+def prove_lost_handoff(capability: SendChunk, *, before_entry_commit: bool = False) -> None:
     # ARRANGE: fresh product rows in lost_handoff.
     # REAL PRODUCTION: attempt_execution and registered WorkTableDelivery recovery.
-    # EXTERNAL SEAM: SendChunk's provider ledger; death after its committed receipt.
+    # EXTERNAL SEAM: SendChunk records provider acceptance across the interrupted boundary.
     # OBSERVE: durable delivered members and exact external acceptance counts.
-    with lost_handoff(capability) as binding:
+    with lost_handoff(capability, before_entry_commit=before_entry_commit) as binding:
         assert_convergent_write_contract(binding)
 
 
 def committed_evidence_proofs(capability: SendChunk) -> tuple[ExtraProof, ...]:
     return (
+        ExtraProof(
+            name="uncommitted_entry_recovery",
+            run=partial(prove_lost_handoff, capability, before_entry_commit=True),
+            transactional=True,
+        ),
         ExtraProof(name="lost_committed_evidence", run=partial(prove_lost_handoff, capability), transactional=True),
         *(
             ExtraProof(
