@@ -3,6 +3,7 @@
 See docs/architecture.md for Due's guarantees and integration boundaries.
 """
 
+import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -12,7 +13,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid7
 
 from django.core.exceptions import EmptyResultSet
 from django.db import DEFAULT_DB_ALIAS, connection, connections, models, transaction
@@ -23,7 +24,7 @@ from django.db.models.sql.compiler import SQLCompiler
 
 from due.django.declarations.eligibility import ExecutionEligibility
 from due.django.declarations.external_services import execution_external_services
-from due.django.identities import WorkId
+from due.django.identities import WorkId, attempt_key_field
 from due.django.integration import current_universe_scope, pin_after_write
 from due.django.models import (
     ATTENTION_WORK_STATES,
@@ -34,12 +35,15 @@ from due.django.models import (
 )
 from due.django.runtime._delivery import dispatch_recovery_page as _dispatch_recovery_page
 from due.django.runtime._sql import (
+    EvidenceMode,
     accept_delivery_eligible_sql,
     accept_delivery_sql,
     claim_work_eligible_sql,
     claim_work_sql,
     has_standard_model_loader,
     hydrate_row,
+    hydrate_started_effect_attempt,
+    insert_checked_attempt_sql,
     locked_row_sql,
     model_sql_meta,
     renew_work_sql,
@@ -318,6 +322,14 @@ def finalize_under_fence[WorkT: DurableWork, ResultT](work: WorkT, finalize: Cal
         _settlement.reset(token)
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaimAttemptSpec:
+    """Static parameters enabling a single-statement claim/accept + initial attempt CTE."""
+
+    evidence_mode: EvidenceMode
+    inline_bulk: bool
+
+
 @dataclass(slots=True)
 class _SuccessHandoff[WorkT: DurableWork]:
     """Invocation-local preparation; the ordinary completion still owns all locks.
@@ -328,9 +340,18 @@ class _SuccessHandoff[WorkT: DurableWork]:
 
     result: object = None
     prepare: Callable[[WorkT], _PreparedWorkUpdates | None] | None = None
+    pre_recorded_attempt: EffectAttempt | None = None
+    allow_fused_completion: bool = False
+    completed: bool = False
 
     def for_result(self, result: object) -> Callable[[WorkT], _PreparedWorkUpdates | None] | None:
         return self.prepare if result is self.result else None
+
+    def consume_pre_recorded_attempt(self) -> EffectAttempt | None:
+        attempt = self.pre_recorded_attempt
+        if attempt is not None:
+            self.pre_recorded_attempt = None
+        return attempt
 
 
 @dataclass(frozen=True, slots=True)
@@ -1612,6 +1633,116 @@ def _accept_delivery_fast[WorkT: DurableWork](
     return WorkClaim(work, token, work.claim_generation, work.desired_revision)
 
 
+def _claim_with_attempt[WorkT: DurableWork](
+    model: type[WorkT],
+    work_id: WorkId,
+    spec: _ClaimAttemptSpec,
+    *,
+    delivery_token: UUID | None,
+    lease_duration: timedelta,
+    expected_revision: int | None,
+    eligibility: ExecutionEligibility | None,
+) -> tuple[WorkClaim[WorkT] | None, EffectAttempt | None] | object:
+    alias = write_db_alias(model)
+    use_now, _ = _resolve_statement_clock(database_now)
+    if (
+        not use_now
+        or _read_database_clock is not _default_read_database_clock
+        or eligibility is not None
+        or model.work_owner_field is not None
+        or not can_combine_saves(model)
+        or not can_combine_saves(EffectAttempt)
+        or alias != DEFAULT_DB_ALIAS
+        or write_db_alias(EffectAttempt) != DEFAULT_DB_ALIAS
+    ):
+        return _USE_FALLBACK
+    db = connections[alias]
+    key_field = attempt_key_field(model)
+    accept = delivery_token is not None
+    work_model_label = model._meta.label_lower
+    if accept:
+        claim_sql = accept_delivery_sql(model, alias, expected_revision is not None, use_now=True)
+        claim_params: list[Any] = [lease_duration, work_id, delivery_token]
+    else:
+        claim_sql = claim_work_sql(model, alias, expected_revision is not None, use_now=True)
+        claim_params = [DurableWorkState.CLAIMED.value, uuid4(), lease_duration, work_id]
+    if expected_revision is not None:
+        claim_params.append(expected_revision)
+
+    insert_sql = insert_checked_attempt_sql(alias, EffectAttempt._meta.db_table, key_field, spec.evidence_mode)
+    attempt: EffectAttempt | None = None
+    with transaction.atomic(using=alias):
+        with db.cursor() as cursor:
+            # Statement 1 acquires the work row lock and claims/accepts the row.
+            cursor.execute(claim_sql, claim_params)
+            row = cursor.fetchone()
+            if row is None:
+                if not accept:
+                    record_work_operation(work_model_label, DurableWorkOperation.CLAIM_MISSED)
+                return None, None
+            work = hydrate_row(model, db, row, alias)
+            assert work.fencing_token is not None
+            claim = WorkClaim(work, work.fencing_token, work.claim_generation, work.desired_revision)
+
+            receipt: dict[str, object] | None = None
+            can_insert = work.lease_expires_at is not None
+            if can_insert and spec.inline_bulk:
+                raw_progress = cast(Any, work).bulk_progress
+                raw_keys = cast(Any, work).bulk_keys
+                can_insert = (
+                    isinstance(raw_progress, list)
+                    and not raw_progress
+                    and isinstance(raw_keys, list)
+                    and bool(raw_keys)
+                )
+                if can_insert:
+                    receipt = {"members": list(raw_keys), "result": []}
+
+            if can_insert:
+                # Statement 2 runs after Statement 1 holds the work lock, so PostgreSQL
+                # READ COMMITTED acquires a fresh snapshot after any lock wait before
+                # checking existing EffectAttempt evidence and inserting UNKNOWN.
+                attempt_id = uuid7()
+                work_id_val = work.pk if key_field == "work_id" else None
+                work_uuid_val = work.pk if key_field == "work_uuid" else None
+                receipt_json = None if receipt is None else json.dumps(receipt)
+                insert_params: list[Any] = []
+                if spec.evidence_mode != "none":
+                    insert_params.extend((work_model_label, work.pk))
+                insert_params.extend(
+                    (
+                        attempt_id,
+                        work_model_label,
+                        work_id_val,
+                        work_uuid_val,
+                        claim.token,
+                        claim.desired_revision,
+                        receipt_json,
+                        work.lease_expires_at,
+                    )
+                )
+                cursor.execute(insert_sql, insert_params)
+                inserted = cursor.fetchone()
+                assert inserted is not None
+                has_possible, inserted_id, started_at = inserted
+                if not has_possible and inserted_id is not None:
+                    assert isinstance(started_at, datetime)
+                    attempt = hydrate_started_effect_attempt(
+                        attempt_id=inserted_id,
+                        work_model=work_model_label,
+                        key_field=key_field,
+                        work_identity=work.pk,
+                        claim_token=claim.token,
+                        desired_revision=claim.desired_revision,
+                        receipt=receipt,
+                        started_at=started_at,
+                        alias=alias,
+                    )
+    if not accept:
+        record_work_operation(work_model_label, DurableWorkOperation.CLAIMED)
+    return claim, attempt
+
+
 def run_work[WorkT: DurableWork, ResultT](
     model: type[WorkT],
     work_id: WorkId,
@@ -1633,6 +1764,7 @@ def run_work[WorkT: DurableWork, ResultT](
     provider_retry_after: Callable[[Exception], timedelta] | None = None,
     database_only: bool = False,
     _completion: Callable[[_WorkCompletion[WorkT]], bool] | None = None,
+    _claim_attempt: _ClaimAttemptSpec | None = None,
     fusion: ClaimFusion = ClaimFusion.NEVER,
     fusion_window: timedelta = timedelta(seconds=1),
 ) -> bool:
@@ -1668,24 +1800,62 @@ def run_work[WorkT: DurableWork, ResultT](
         )
         if fused is not None:
             return fused
-    claim = (
-        claim_work(
-            model, work_id, lease_duration=lease_duration, expected_revision=expected_revision, eligibility=eligibility
-        )
-        if delivery_token is None
-        else accept_delivery(
+    pre_recorded_attempt: EffectAttempt | None = None
+    claim: WorkClaim[WorkT] | None
+    if _claim_attempt is not None and not database_only:
+        fast = _claim_with_attempt(
             model,
             work_id,
-            delivery_token,
+            _claim_attempt,
+            delivery_token=delivery_token,
             lease_duration=lease_duration,
             expected_revision=expected_revision,
             eligibility=eligibility,
         )
-    )
+        if isinstance(fast, tuple):
+            claim, pre_recorded_attempt = fast
+        else:
+            claim = (
+                claim_work(
+                    model,
+                    work_id,
+                    lease_duration=lease_duration,
+                    expected_revision=expected_revision,
+                    eligibility=eligibility,
+                )
+                if delivery_token is None
+                else accept_delivery(
+                    model,
+                    work_id,
+                    delivery_token,
+                    lease_duration=lease_duration,
+                    expected_revision=expected_revision,
+                    eligibility=eligibility,
+                )
+            )
+    else:
+        claim = (
+            claim_work(
+                model,
+                work_id,
+                lease_duration=lease_duration,
+                expected_revision=expected_revision,
+                eligibility=eligibility,
+            )
+            if delivery_token is None
+            else accept_delivery(
+                model,
+                work_id,
+                delivery_token,
+                lease_duration=lease_duration,
+                expected_revision=expected_revision,
+                eligibility=eligibility,
+            )
+        )
     if claim is None:
         return False
     with current_universe_scope(claim.work.work_universe()), execution_external_services():
-        return _execute_claim(claim, **options)
+        return _execute_claim(claim, pre_recorded_attempt=pre_recorded_attempt, **options)
 
 
 class _NotFused(Exception):
@@ -1785,10 +1955,13 @@ def _execute_claim[WorkT: DurableWork, ResultT](
     failure: _FailurePolicy[WorkT],
     database_only: bool,
     completion: Callable[[_WorkCompletion[WorkT]], bool] | None = None,
+    pre_recorded_attempt: EffectAttempt | None = None,
 ) -> bool:
     model = claim.model
     context = WorkExecutionContext(claim=claim, lease_duration=lease_duration)
     fused = claim.uncommitted is not None
+    context._success.pre_recorded_attempt = pre_recorded_attempt
+    context._success.allow_fused_completion = completion is None and not database_only and not fused
     try:
         # Database callbacks and their settlement share one commit. Acquire the
         # producer's owner-before-work locks and revalidate authority before any
@@ -1818,6 +1991,8 @@ def _execute_claim[WorkT: DurableWork, ResultT](
                         failure.finalize_retry, TimeoutError("continuation deadline reached")
                     ),
                 )
+            elif context._success.completed and result is context._success.result:
+                completed = True
             else:
                 pending = _WorkCompletion(
                     claim,
