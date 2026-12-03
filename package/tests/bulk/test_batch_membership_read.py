@@ -68,6 +68,8 @@ def test_failed_commit_discards_the_prepared_provider_call(request, layout, monk
     work = operation.model.objects.create(universe="acme", bulk_keys=["a", "b"])
     claim = claim_work(type(work), work.pk, lease_duration=operation.policy.lease_duration)
     assert claim is not None
+    work.refresh_from_db()
+    original_expiry = work.lease_expires_at
     reached = []
     concrete = transaction.get_connection()
     missing = object()
@@ -83,6 +85,8 @@ def test_failed_commit_discards_the_prepared_provider_call(request, layout, monk
         patch.setattr(type(concrete), "commit", fail_commit)
         with pytest.raises(DatabaseError, match="attempt commit failed"):
             operation._apply_with_evidence(claim.work, WorkExecutionContext(claim, operation.policy.lease_duration))
+    work.refresh_from_db()
+    assert work.lease_expires_at == original_expiry
     assert vars(concrete).get("commit", missing) is original_binding
     assert reached == [("a", "b")]
     assert SendChunk.calls == []

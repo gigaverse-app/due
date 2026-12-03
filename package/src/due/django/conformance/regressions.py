@@ -8,6 +8,7 @@ resources, never alongside application workers in the same process.
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import partial
 from typing import cast
 from unittest.mock import patch
@@ -206,9 +207,12 @@ def _with_duplicate_effect[OwnerT: Model, W: ExternalOperationWork, ResultT](
     reached = False
 
     def repeated(
-        instance: DurableExternalOperation[OwnerT, W, ResultT], claim: WorkClaim[W]
+        instance: DurableExternalOperation[OwnerT, W, ResultT],
+        claim: WorkClaim[W],
+        *,
+        renew_for: timedelta | None = None,
     ) -> tuple[EffectAttempt, Callable[[W], ResultT | AppliedEffectEvidence[ResultT]]]:
-        attempt, perform = original(instance, claim)
+        attempt, perform = original(instance, claim, renew_for=renew_for)
         if instance is not capability:
             return attempt, perform
 
