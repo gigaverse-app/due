@@ -1196,6 +1196,10 @@ def assert_settlement_wakes_declared_dependents[W: UniverseDurableWork, ResultT]
                 f"{name}: settlement published {published} wake(s) for {label}:{before.pk} "
                 f"in state {before.state}; expected {expected}"
             )
+            assert upstream_table != table, (
+                f"{name}: the upstream and dependent models share {table}; "
+                "PostgreSQL relation locks cannot establish row order within one table"
+            )
             pair = {upstream_table, table}
             together = [seq for seq in recorder.sequences if pair.issubset(seq.tables)]
             assert together, f"{name}: positive control: no settlement transaction locked {upstream_table} and {table}"

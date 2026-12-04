@@ -155,7 +155,7 @@ Import declarations from `due.django.conformance.examples` and enroll through
 The dependent-wake proof samples PostgreSQL relation locks during settlement. It checks
 that the upstream work table was locked in an earlier statement than the dependent
 table, including locks acquired inside raw SQL or triggers. The recorder can only
-establish order across statements.
+establish order across statements on distinct physical tables.
 
 Use independent observations: product state, provider state, files, or real
 boundary call counters. Work-row success alone cannot establish completion of

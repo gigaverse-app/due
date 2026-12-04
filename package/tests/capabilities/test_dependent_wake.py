@@ -372,17 +372,34 @@ def test_generated_proof_rejects_a_settlement_that_does_not_wake(monkeypatch: py
         assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
 
 
-def test_generated_proof_rejects_an_early_shared_lock_on_the_dependent(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("lock_sql", "diagnostic"),
+    [
+        pytest.param(
+            "SELECT id FROM tests_dependentwork WHERE owner_id = %s FOR SHARE",
+            "tests_dependentwork -> tests_primitivework",
+            id="dependent-first",
+        ),
+        pytest.param(
+            "SELECT d.id FROM tests_dependentwork d JOIN tests_primitivework w ON w.owner_id = d.owner_id "
+            "WHERE d.owner_id = %s FOR SHARE OF d, w",
+            "their lock order could not be established",
+            id="both-in-one-statement",
+        ),
+    ],
+)
+def test_generated_proof_requires_an_observable_upstream_first_order(
+    monkeypatch: pytest.MonkeyPatch, lock_sql: str, diagnostic: str
+) -> None:
     execute = PrimitiveEffect.execute_now
 
-    def lock_dependent_first(self: PrimitiveEffect, work: PrimitiveWork) -> bool:
+    def lock_before_settlement(self: PrimitiveEffect, work: PrimitiveWork) -> bool:
         with transaction.atomic():
             with connection.cursor() as cursor:
-                cursor.execute("SELECT id FROM tests_dependentwork WHERE owner_id = %s FOR SHARE", [work.owner_id])
+                cursor.execute(lock_sql, [work.owner_id])
             PrimitiveWork.objects.select_for_update().get(pk=work.pk)
         return execute(self, work)
 
-    monkeypatch.setattr(PrimitiveEffect, "execute_now", lock_dependent_first)
-    with pytest.raises(AssertionError, match="inconsistent row-lock order") as error:
+    monkeypatch.setattr(PrimitiveEffect, "execute_now", lock_before_settlement)
+    with pytest.raises(AssertionError, match=diagnostic):
         assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
-    assert "tests_dependentwork -> tests_primitivework" in str(error.value)
