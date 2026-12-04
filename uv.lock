@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 
 [manifest]
@@ -294,8 +294,8 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'selftest'", specifier = ">=8.4" },
     { name = "pytest-asyncio", marker = "extra == 'selftest'", specifier = ">=1.2" },
     { name = "pytest-mock", marker = "extra == 'selftest'", specifier = ">=3.16" },
-    { name = "pytest-obligation", extras = ["celery", "debt", "django", "exploration"], marker = "extra == 'selftest'", specifier = ">=0.26.0,<1" },
-    { name = "pytest-obligation", extras = ["celery", "debt", "django", "exploration"], marker = "extra == 'testing'", specifier = ">=0.26.0,<1" },
+    { name = "pytest-obligation", extras = ["celery", "debt", "django", "exploration"], marker = "extra == 'selftest'", specifier = ">=1,<2" },
+    { name = "pytest-obligation", extras = ["celery", "debt", "django", "exploration"], marker = "extra == 'testing'", specifier = ">=1,<2" },
     { name = "pytest-xdist", marker = "extra == 'selftest'", specifier = ">=3.8" },
     { name = "sentry-sdk", specifier = ">=2,<3" },
 ]
@@ -880,15 +880,15 @@ wheels = [
 
 [[package]]
 name = "pytest-obligation"
-version = "0.26.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pytest" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/df/c83f9365bae98d83796952bf9ce1577a66f90f917b7c247ea8355df976a3/pytest_obligation-0.26.0.tar.gz", hash = "sha256:078819f4b39429a839cbf97d84ef61bad7752a24a6a39de8463b4e6fa19084f8", size = 803284, upload-time = "2026-11-04T18:23:46.468Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a0/6b/571c206616e42a0afab0ac54755905d9c6a382938c02885539a30c7d68ca/pytest_obligation-1.0.0.tar.gz", hash = "sha256:893d4f697308e378935cc99da3713258f7d0a030b124ef43ea5ef74efc685781", size = 863099, upload-time = "2026-12-04T02:21:46.98Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/5d/2af02420d2e30438b38e39c670cf05dcf1e2574f4e358584371edc3334ae/pytest_obligation-0.26.0-py3-none-any.whl", hash = "sha256:fd41fb32098fcd93f350c0c71507d6e5eac7bf70fe3f193efd3031337f81842d", size = 531443, upload-time = "2026-11-04T18:23:44.515Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/fd/83ec4f799ecf0f2d286699e7d008367572413f5dacdef24dfb4ded12aee0/pytest_obligation-1.0.0-py3-none-any.whl", hash = "sha256:5d67a806e18da39dc0312661e24a62346b15ebc74848a915047a06950a74310d", size = 565398, upload-time = "2026-12-04T02:21:45.335Z" },
 ]
 
 [package.optional-dependencies]

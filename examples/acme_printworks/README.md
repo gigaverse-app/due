@@ -123,7 +123,8 @@ Use an environment with the repository's development dependencies for that comma
 queue and provider files. Reports go to ignored `acme-reports/`.
 
 The standalone requirements pin Python-compatible Django 6.0.9, published
-`django-due==0.8.0` and `pytest-obligation==0.15.0`. Verification used Python 3.14,
+`django-due==0.8.0` and `pytest-obligation==1.0.0`. The original verification
+with pytest-obligation 0.15.0 used Python 3.14,
 PostgreSQL 16, Redis 7, Celery prefork workers and Beat. Tests control clocks and
 transport faults while running Due's real transitions. The live demo verifies
 actual broker and scheduler wiring. The provided Compose launcher is a convenience;

@@ -24,8 +24,10 @@ import due.django.conformance as conformance  # noqa: E402
 
 requirements = [Requirement(value) for value in importlib.metadata.requires("django-due") or []]
 obligation = next(item for item in requirements if item.name == "pytest-obligation")
-assert not obligation.specifier.contains("0.25.2"), "testing extra permits a release without cost contracts"
-assert obligation.specifier.contains("0.26.0")
+assert not obligation.specifier.contains("0.29.0")
+assert obligation.specifier.contains("1.0.0")
+assert not obligation.specifier.contains("2.0.0")
+assert obligation.specifier.contains(importlib.metadata.version("pytest-obligation"))
 assert conformance.EffectExamples.__dataclass_fields__["extras"].default == ()
 assert callable(ExtraProof) and callable(RegressionControl)
 assert COST_BASELINE.name == "obligation_cost_baseline.yaml"

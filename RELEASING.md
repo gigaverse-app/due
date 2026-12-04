@@ -127,7 +127,7 @@ maintain a second copy of that logic here.
 
 ## Current dependency release prerequisite
 
-The conformance code requires pytest-obligation 0.26.0 or later: 0.24.0 added
+The conformance code uses the published pytest-obligation 1.x series. Version 0.24.0 added
 the shared regression, expiry and index controls, and 0.26.0 the cost contracts
 (`pytest_obligation.costs`) the generated `test_statement_cost` cases use.
 Development and release CI resolve the testing extra entirely from published
