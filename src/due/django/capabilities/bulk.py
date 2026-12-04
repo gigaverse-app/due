@@ -453,6 +453,11 @@ class _BatchProgress[WorkT: BulkEffectWork | BulkExternalOperationWork, ResultT:
 
     result_type: type[ResultT] = field(kw_only=True)
     bulk_policy: BulkRetryPolicy = field(default=BulkRetryPolicy(1, timedelta(seconds=60)), kw_only=True)
+    recorded_failures: ClassVar[tuple[type[Exception], ...]] = (
+        EffectOutcomeUnknownError,
+        EffectNotAppliedError,
+        BulkRetryNeeded,
+    )
 
     @cached_property
     def progress_adapter(self) -> TypeAdapter[BulkResult[ResultT]]:

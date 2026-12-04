@@ -5,22 +5,26 @@ See docs/architecture.md for Due's guarantees and integration boundaries.
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from functools import cache, partial
+from time import sleep as time_sleep
 from typing import Any, ClassVar, Self, cast, final
 from uuid import UUID
 
 from django.db import OperationalError, connection, models, transaction
+from django.db.models import Count, Min, Q
+from django.db.models.functions import Now
 from django.utils.timezone import is_naive
 from psycopg.errors import LockNotAvailable
 
 from due.django._overrides import inherits_unchanged
 from due.django.declarations.capture import Capture
+from due.django.declarations.concurrency import CONCURRENCY_WAIT, ConcurrencyLimit
 from due.django.declarations.dependents import Dependent
 from due.django.declarations.eligibility import ExecutionEligibility
 from due.django.declarations.mirrors import Outcome
@@ -68,12 +72,22 @@ from due.django.runtime.recovery_pass import (
     deferral_identity_problem,
     recovery_tick,
 )
-from due.errors import CompletionStatus, EffectNotAppliedError, WorkIncomplete
+from due.errors import CompletionStatus, EffectNotAppliedError, EffectOutcomeUnknownError, WorkIncomplete
 from due.observability import capture_exception_safely
 from due.observations import AppliedEffectEvidence, effect_result
 from due.retry_delays import ExponentialDelay
 
 logger = logging.getLogger(__name__)
+
+#: States a drain offers to the ordinary claim; UNKNOWN work waits for evidence, never for a drain.
+_DRAINABLE_STATES = (
+    DurableWorkState.READY,
+    DurableWorkState.QUEUED,
+    DurableWorkState.CLAIMED,
+    DurableWorkState.RETRYABLE,
+)
+_HANDED_OUT_POLL = timedelta(seconds=1)
+_SHORTEST_DRAIN_WAIT = timedelta(milliseconds=100)
 
 FAILED_TERMINAL_STATES = (
     DurableWorkState.TERMINAL_FAILED.value,
@@ -226,7 +240,10 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
     policy: DurableWorkPolicy
     eligibility: ExecutionEligibility | None = dataclass_field(default=None, kw_only=True)
     wakes: tuple[Dependent[WorkT], ...] = dataclass_field(default=(), kw_only=True)
+    concurrency: ConcurrencyLimit[Any, Any] | None = dataclass_field(default=None, kw_only=True)
     execution_contract: ClassVar[ReplayContract] = ReplayContract.REPLAY_SAFE
+    #: Failures an attempt raises after Due has already committed the row's next state.
+    recorded_failures: ClassVar[tuple[type[Exception], ...]] = (EffectOutcomeUnknownError, EffectNotAppliedError)
     supports_repair_window: ClassVar[bool] = False
     _database_only: ClassVar[bool] = False
     #: Whether other code may wake this work; a capability whose rows are claimed by another's protocol opts out.
@@ -331,6 +348,8 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
             timedelta(0) < self.deadline_wakeup_horizon <= timedelta(minutes=5)
         ):
             raise ValueError("deadline_wakeup_horizon must be positive and at most five minutes")
+        if self.concurrency is not None:
+            self.model._meta.get_field(self.concurrency.field)
         if self.policy.max_repair_window is not None and not self.supports_repair_window:
             raise ValueError("max_repair_window is only supported by replay-safe projections and scheduled actions")
         expected = (
@@ -501,7 +520,7 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
         transitioned = run_work(
             self.model,
             work_id,
-            handler=self.apply,
+            handler=self.apply if self.concurrency is None else self._apply_within_limit,
             classify_error=self.classify_error,
             lease_duration=self.policy.lease_duration,
             retry_delay=self.policy.delay_at(0),
@@ -518,7 +537,8 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
             database_only=self._database_only,
             eligibility=self.eligibility,
             _completion=completion,
-            _claim_attempt=self._claim_attempt_spec(),
+            # A limited execution may pause before it starts, so no attempt is recorded with its claim.
+            _claim_attempt=self._claim_attempt_spec() if self.concurrency is None else None,
             fusion=self.claim_fusion,
             fusion_window=self.claim_fusion_window,
         )
@@ -527,6 +547,149 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
             # cannot undo it or spend retry budget; the sweep still owns liveness.
             transport.notify_after_commit(self.work_name, self._enqueue_deadline_hint, work_id)
         return transitioned
+
+    def _concurrency_key(self, work: WorkT) -> Hashable | None:
+        assert self.concurrency is not None
+        return getattr(work, cast(models.Field, self.model._meta.get_field(self.concurrency.field)).attname)
+
+    def _apply_within_limit(self, work: WorkT, context: WorkExecutionContext[WorkT]) -> ResultT | ContinueAfter:
+        limit = self.concurrency
+        assert limit is not None
+        key = self._concurrency_key(work)
+        if key is None:
+            return self.apply(work, context)
+        outermost = not limit.slots.holds(key)
+        try:
+            with limit.slots.acquire(key) as slot:
+                if slot.number is None:
+                    outermost = False
+                    return ContinueAfter(limit.retry_after, until=None, reason=CONCURRENCY_WAIT)
+                return self.apply(work, context)
+        finally:
+            if outermost:
+                # This execution's slot is free again: hand it to the row that waited longest.
+                self._admit_waiting(key, count=1, notify_worker=True)
+
+    def _waiting_for_slot(self, key: Hashable) -> models.QuerySet[WorkT]:
+        assert self.concurrency is not None
+        return self.model.objects.filter(
+            **{self.concurrency.field: key},
+            state=DurableWorkState.READY,
+            last_error_code=CONCURRENCY_WAIT,
+            available_at__gt=Now(),
+        )
+
+    def _admit_waiting(self, key: Hashable, *, count: int | None, notify_worker: bool) -> int:
+        """Make rows that only waited for a slot due now; a claim still decides who runs."""
+        waiting = self._waiting_for_slot(key)
+        if count is None:
+            return waiting.update(available_at=Now())
+        admitted = list(waiting.order_by("available_at", "pk").values_list("pk", flat=True)[:count])
+        if admitted:
+            self._waiting_for_slot(key).filter(pk__in=admitted).update(available_at=Now())
+            if notify_worker:
+                for work_id in admitted:
+                    transport.notify_after_commit(self.work_name, self.enqueue_execution, work_id)
+        return len(admitted)
+
+    def _returning_within(self, key: Hashable, linger: timedelta) -> timedelta | None:
+        """How long until a row this key's drain could not take becomes takeable, if within ``linger``."""
+        assert self.concurrency is not None
+        now = database_now()
+        returning = Q(state__in=CLAIMABLE_STATES, available_at__lte=now + linger)
+        if self.eligibility is not None:
+            # A row its gate holds back is not coming back, however due it looks.
+            returning &= self.eligibility.predicate(now=now)
+        waiting = self.model.objects.filter(**{self.concurrency.field: key}).aggregate(
+            returns_at=Min("available_at", filter=returning),
+            # A delivery's lease starts when recovery reserves the row for it.
+            handed_out=Count(
+                "pk",
+                filter=Q(
+                    state=DurableWorkState.QUEUED,
+                    lease_expires_at__gte=now + self.policy.lease_duration - linger,
+                ),
+            ),
+        )
+        if waiting["returns_at"] is not None:
+            return max(waiting["returns_at"] - now, _SHORTEST_DRAIN_WAIT)
+        return _HANDED_OUT_POLL if waiting["handed_out"] else None
+
+    def drain(
+        self,
+        key: Hashable,
+        *,
+        order_by: Sequence[str] = ("pk",),
+        linger: timedelta | None = None,
+        stop: Callable[[], bool] | None = None,
+        sleep: Callable[[float], None] = time_sleep,
+    ) -> int:
+        """
+        Run this key's unfinished work here, in order, inside one of the key's slots.
+
+        A fast path for a caller that has just produced a group of rows, such as
+        a campaign's chunks: it holds one slot and offers every unfinished row
+        to the ordinary claim, so nothing here bypasses fencing, eligibility or
+        retry policy. Rows that another delivery released for want of a slot run
+        here at once. Rows that recovery has reserved for a delivery, or that
+        return within ``linger`` (default: twice the limit's ``retry_after``),
+        are waited for; anything further off is left to recovery. ``stop`` is
+        asked before each row. Returns how many attempts ran; 0 when the key
+        has no free slot.
+        """
+        require_autocommit()
+        limit = self.concurrency
+        if limit is None:
+            raise TypeError(f"{type(self).__name__} declares no concurrency limit to drain within")
+        linger = 2 * limit.retry_after if linger is None else linger
+        unfinished = self.model.objects.filter(**{limit.field: key}, state__in=_DRAINABLE_STATES)
+        outermost = not limit.slots.holds(key)
+        try:
+            with limit.slots.acquire(key) as slot:
+                if slot.number is None:
+                    outermost = False
+                    return 0
+                return self._drain_passes(key, unfinished, order_by=order_by, linger=linger, stop=stop, sleep=sleep)
+        finally:
+            if outermost:
+                # A stopped or timed-out drain may leave rows waiting for the slot it held.
+                self._admit_waiting(key, count=1, notify_worker=True)
+
+    def _drain_passes(
+        self,
+        key: Hashable,
+        unfinished: models.QuerySet[WorkT],
+        *,
+        order_by: Sequence[str],
+        linger: timedelta,
+        stop: Callable[[], bool] | None,
+        sleep: Callable[[float], None],
+    ) -> int:
+        ran = 0
+        idle = timedelta(0)
+        while True:
+            self._admit_waiting(key, count=None, notify_worker=False)
+            ran_this_pass = 0
+            offered = unfinished
+            if self.eligibility is not None:
+                offered = self.eligibility.filter(unfinished, now=database_now())
+            for work_id in list(offered.order_by(*order_by).values_list("pk", flat=True)):
+                if stop is not None and stop():
+                    return ran + ran_this_pass
+                try:
+                    attempted = self.attempt_execution(work_id)
+                except self.recorded_failures:
+                    attempted = True
+                ran_this_pass += attempted
+            ran += ran_this_pass
+            if stop is not None and stop():
+                return ran
+            wait = self._returning_within(key, linger)
+            idle = timedelta(0) if ran_this_pass else idle + (wait or timedelta(0))
+            # A row that is takeable by its columns yet never taken must not hold a worker.
+            if wait is None or idle > 2 * linger:
+                return ran
+            sleep(wait.total_seconds())
 
     def enqueue_execution(self, work_id: WorkId) -> None:
         require_autocommit()

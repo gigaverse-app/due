@@ -103,12 +103,16 @@ class ContinueAfter:
 
     delay: timedelta
     until: datetime | None
+    #: Recorded as the waiting row's ``last_error_code``; a claim clears it.
+    reason: str = ""
 
     def __post_init__(self) -> None:
         if self.delay <= timedelta(0):
             raise ValueError("continuation delay must be positive")
         if self.until is not None and self.until.utcoffset() is None:
             raise ValueError("continuation deadline must be timezone-aware")
+        if len(self.reason) > 64:
+            raise ValueError("continuation reason must contain at most 64 characters")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2172,7 +2176,7 @@ def continue_work[WorkT: DurableWork](
             lease_expires_at=None,
             available_at=available_at,
             completed_at=now if expired else None,
-            last_error_code="continuation_deadline" if expired else "",
+            last_error_code="continuation_deadline" if expired else continuation.reason,
             updated_at=now,
         )
         if updated and expired:
