@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.15.0](https://github.com/gigaverse-app/due/compare/v0.14.3...v0.15.0) (2026-12-04)
+
+
+### Features
+
+* **capabilities:** limit concurrent executions per key and drain a key inline ([#230](https://github.com/gigaverse-app/due/issues/230)) ([a0a824c](https://github.com/gigaverse-app/due/commit/a0a824c32bfc44dc0a1b590ee74eb2674b4b8868))
+
+
+### Bug fixes
+
+* **bulk:** preserve receipt and finalizer semantics in fused settlement ([#226](https://github.com/gigaverse-app/due/issues/226)) ([c778a69](https://github.com/gigaverse-app/due/commit/c778a6912655c667b0feea69fab746cc8a08c2f5))
+
 ## [0.14.3](https://github.com/gigaverse-app/due/compare/v0.14.2...v0.14.3) (2026-12-03)
 
 
