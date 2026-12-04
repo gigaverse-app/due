@@ -27,7 +27,7 @@ class ClaimAndSettlementDriver(ActionDriver):
     """Subclass this, implement each action against the real code, and read state back in observe()."""
 
     __quint_contract__ = "claim-and-settlement"
-    __quint_fingerprint__ = "abf7550f6561874f9b6cb70ff1289bceb46d437278a95d5cd86f07a83b094bcb"
+    __quint_fingerprint__ = "9485c1c74a10cf98179d5c69a1945c68a490c012fa48173a9c54b7162ded1167"
     __quint_codegen_command__ = "pytest-quint-connect codegen quint-connect.json"
     __quint_actions__ = {
         "init": ("init", ()),
