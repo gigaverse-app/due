@@ -9,7 +9,7 @@ from pytest_obligation import configure
 
 from due.django.conformance.host import work_table_host
 
-configure(work_table_host(production_packages={"tests.harness"}))
+configure(work_table_host(production_packages={"tests.harness"}, strict_commit_visibility=True))
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -114,6 +114,7 @@ def prove_settlement_commit_histories(capability: SendChunk, *, set_based: bool 
 
     history = HandoffHistory(
         name="bounded completion commit",
+        crash_recovery=True,
         arrange=arrange,
         transition=settle,
         observe=observe,

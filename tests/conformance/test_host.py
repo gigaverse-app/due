@@ -60,3 +60,24 @@ def test_application_receiver_faults_use_the_framework_breaker_and_restore_it() 
     assert fault.count == 1 and received == ["handled"]
     signal.send(sender=None)
     assert received == ["handled", "handled"]
+
+
+@pytest.mark.no_db
+def test_work_table_host_forwards_commit_visibility_options() -> None:
+    import functools
+
+    from pytest_obligation.models import ObligationContractDesignError
+
+    host = work_table_host(
+        production_packages={"tests.harness"},
+        database_aliases=("default",),
+        strict_commit_visibility=True,
+    )
+    assert isinstance(host.worker_killer, functools.partial)
+    assert host.worker_killer.keywords["aliases"] == ("default",)
+    assert host.worker_killer.keywords["fail_on_unobserved"] is True
+    assert isinstance(host.database_marks, functools.partial)
+    assert host.database_marks.keywords["databases"] == ("default",)
+
+    with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
+        work_table_host(production_packages={"tests.harness"}, database_aliases=())
