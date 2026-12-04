@@ -1,6 +1,6 @@
 django-due[redis]==0.8.0
 Django==6.0.9
 # Install the test extras directly because django-due 0.8.0 bounds its testing extra to 0.x.
-pytest-obligation[celery,debt,django,exploration]==1.0.0
+pytest-obligation[celery,debt,django,exploration]==1.1.0
 pytest-django==4.11.1
 time-machine==3.5.1

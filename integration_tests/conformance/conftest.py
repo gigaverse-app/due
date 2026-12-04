@@ -8,7 +8,7 @@ from examples.celery_app import app
 from integration_tests.conformance.document_examples import environment
 from integration_tests.examples.books_support import index_environment
 
-configure(work_table_host(production_packages={"examples"}))
+configure(work_table_host(production_packages={"examples"}, strict_commit_visibility=True))
 app.set_default()
 app.set_current()
 
