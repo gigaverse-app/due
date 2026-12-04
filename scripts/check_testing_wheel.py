@@ -24,8 +24,8 @@ import due.django.conformance as conformance  # noqa: E402
 
 requirements = [Requirement(value) for value in importlib.metadata.requires("django-due") or []]
 obligation = next(item for item in requirements if item.name == "pytest-obligation")
-assert not obligation.specifier.contains("0.29.0")
-assert obligation.specifier.contains("1.0.0")
+assert not obligation.specifier.contains("1.0.0")
+assert obligation.specifier.contains("1.1.0")
 assert not obligation.specifier.contains("2.0.0")
 assert obligation.specifier.contains(importlib.metadata.version("pytest-obligation"))
 assert conformance.EffectExamples.__dataclass_fields__["extras"].default == ()

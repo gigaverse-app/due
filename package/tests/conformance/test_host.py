@@ -81,4 +81,3 @@ def test_work_table_host_forwards_commit_visibility_options() -> None:
 
     with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
         work_table_host(production_packages={"tests.harness"}, database_aliases=())
-
