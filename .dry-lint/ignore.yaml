@@ -1,0 +1,11 @@
+schema: 1
+
+distinct:
+  - symbol: package/src/due/django/runtime/coordination.py::ContinueAfter
+    from:
+      - package/src/due/django/runtime/coordination.py::ReopenAfter
+    reason: >-
+      ContinueAfter releases a claim that has not applied its inputs, with an
+      optional deadline that exhausts the work. ReopenAfter follows a
+      successful settlement and schedules a repair. A handler returns one or
+      the other, and the runtime settles them through different transitions.

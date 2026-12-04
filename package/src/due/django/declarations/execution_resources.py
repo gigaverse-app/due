@@ -40,6 +40,11 @@ class ExecutionResource[KeyT: Hashable, ValueT]:
         default_factory=lambda: ContextVar("due_execution_resources", default=()), init=False, repr=False
     )
 
+    def holds(self, key: KeyT) -> bool:
+        """Whether the calling execution already owns an open scope for ``key``."""
+        owner = _owner()
+        return any(lease.active and lease.owner == owner and lease.key == key for lease in self._leases.get())
+
     @contextmanager
     def acquire(self, key: KeyT) -> Iterator[ValueT]:
         owner = _owner()
