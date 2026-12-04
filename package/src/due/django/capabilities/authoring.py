@@ -596,11 +596,12 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
         """How long until a row this key's drain could not take becomes takeable, if within ``linger``."""
         assert self.concurrency is not None
         now = database_now()
+        returning = Q(state__in=CLAIMABLE_STATES, available_at__lte=now + linger)
+        if self.eligibility is not None:
+            # A row its gate holds back is not coming back, however due it looks.
+            returning &= self.eligibility.predicate(now=now)
         waiting = self.model.objects.filter(**{self.concurrency.field: key}).aggregate(
-            returns_at=Min(
-                "available_at",
-                filter=Q(state__in=CLAIMABLE_STATES, available_at__lte=now + linger),
-            ),
+            returns_at=Min("available_at", filter=returning),
             # A delivery's lease starts when recovery reserves the row for it.
             handed_out=Count(
                 "pk",
@@ -642,34 +643,53 @@ class DurableWorkCapability[WorkT: UniverseDurableWork, ResultT = None](ABC):
             raise TypeError(f"{type(self).__name__} declares no concurrency limit to drain within")
         linger = 2 * limit.retry_after if linger is None else linger
         unfinished = self.model.objects.filter(**{limit.field: key}, state__in=_DRAINABLE_STATES)
+        outermost = not limit.slots.holds(key)
+        try:
+            with limit.slots.acquire(key) as slot:
+                if slot.number is None:
+                    outermost = False
+                    return 0
+                return self._drain_passes(key, unfinished, order_by=order_by, linger=linger, stop=stop, sleep=sleep)
+        finally:
+            if outermost:
+                # A stopped or timed-out drain may leave rows waiting for the slot it held.
+                self._admit_waiting(key, count=1, notify_worker=True)
+
+    def _drain_passes(
+        self,
+        key: Hashable,
+        unfinished: models.QuerySet[WorkT],
+        *,
+        order_by: Sequence[str],
+        linger: timedelta,
+        stop: Callable[[], bool] | None,
+        sleep: Callable[[float], None],
+    ) -> int:
         ran = 0
-        with limit.slots.acquire(key) as slot:
-            if slot.number is None:
-                return 0
-            idle = timedelta(0)
-            while True:
-                self._admit_waiting(key, count=None, notify_worker=False)
-                ran_this_pass = 0
-                offered = unfinished
-                if self.eligibility is not None:
-                    offered = self.eligibility.filter(unfinished, now=database_now())
-                for work_id in list(offered.order_by(*order_by).values_list("pk", flat=True)):
-                    if stop is not None and stop():
-                        return ran + ran_this_pass
-                    try:
-                        attempted = self.attempt_execution(work_id)
-                    except self.recorded_failures:
-                        attempted = True
-                    ran_this_pass += attempted
-                ran += ran_this_pass
+        idle = timedelta(0)
+        while True:
+            self._admit_waiting(key, count=None, notify_worker=False)
+            ran_this_pass = 0
+            offered = unfinished
+            if self.eligibility is not None:
+                offered = self.eligibility.filter(unfinished, now=database_now())
+            for work_id in list(offered.order_by(*order_by).values_list("pk", flat=True)):
                 if stop is not None and stop():
-                    return ran
-                wait = self._returning_within(key, linger)
-                idle = timedelta(0) if ran_this_pass else idle + (wait or timedelta(0))
-                # A row that is takeable by its columns yet never taken must not hold a worker.
-                if wait is None or idle > 2 * linger:
-                    return ran
-                sleep(wait.total_seconds())
+                    return ran + ran_this_pass
+                try:
+                    attempted = self.attempt_execution(work_id)
+                except self.recorded_failures:
+                    attempted = True
+                ran_this_pass += attempted
+            ran += ran_this_pass
+            if stop is not None and stop():
+                return ran
+            wait = self._returning_within(key, linger)
+            idle = timedelta(0) if ran_this_pass else idle + (wait or timedelta(0))
+            # A row that is takeable by its columns yet never taken must not hold a worker.
+            if wait is None or idle > 2 * linger:
+                return ran
+            sleep(wait.total_seconds())
 
     def enqueue_execution(self, work_id: WorkId) -> None:
         require_autocommit()
