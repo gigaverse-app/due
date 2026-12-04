@@ -156,7 +156,7 @@ different parts of the same application, provided each obligation has one owner.
   inputs, external calls, and local settlement. Migrations and registration are
   more work than decorating a simple function. That structure should remove
   meaningful application coordination, not just add ceremony.
-- **A specific runtime.** The current alpha requires Python 3.14+, Django
+- **A specific runtime.** The current release requires Python 3.14+, Django
   >=6.0.8,<7, PostgreSQL, Celery, a broker, workers, and periodic recovery.
   Only work-table composition is public. A PostgreSQL-only queue can have fewer
   moving parts. See [integration](../package/docs/integration.md) and [extraction scope](extraction.md).

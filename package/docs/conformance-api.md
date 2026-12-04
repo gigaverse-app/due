@@ -2,8 +2,8 @@
 
 Start with the [authoring walkthrough](conformance.md). This reference describes
 what applications supply, what the harness owns, and where to extend it.
-All paths below are relative to `due.django.conformance`. Due is alpha; these are
-the intended public imports, not a promise of API stability before 1.0.
+All paths below are relative to `due.django.conformance`. These are the public
+imports; from 1.0 they change incompatibly only in a major release.
 
 ## Public imports
 

@@ -46,7 +46,7 @@ uv add 'django-due[redis]'
 
 The distribution is **django-due**; Python imports use **due**. You need Python
 3.14+, Django 6.0.8+ (below 7), PostgreSQL, Celery, a broker, workers and a recurring
-recovery scheduler. The API is alpha. Review and lock the installed release.
+recovery scheduler. The public API follows SemVer from 1.0. Lock the installed release.
 
 ```mermaid
 flowchart LR
