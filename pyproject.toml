@@ -1,5 +1,9 @@
 [dependency-groups]
 lint = ["ruff>=0.14", "pre-commit>=4.3"]
+contracts = [
+    "django-due[selftest]",
+    "pytest-quint-connect>=1.4.1,<2",
+]
 dev = [
     "django-due[selftest]",
     { include-group = "lint" },

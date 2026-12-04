@@ -8,6 +8,10 @@ members = [
 ]
 
 [manifest.dependency-groups]
+contracts = [
+    { name = "django-due", extras = ["selftest"], editable = "package" },
+    { name = "pytest-quint-connect", specifier = ">=1.4.1,<2" },
+]
 dev = [
     { name = "celery-types", specifier = ">=0.26" },
     { name = "django-due", extras = ["selftest"], editable = "package" },
@@ -906,6 +910,18 @@ django = [
 ]
 exploration = [
     { name = "hypothesis" },
+]
+
+[[package]]
+name = "pytest-quint-connect"
+version = "1.4.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/01/16/08595c5773c0a78156270ef60a16db7fed7aadd1085b53ad9cb339c2ae61/pytest_quint_connect-1.4.1.tar.gz", hash = "sha256:198e5f6bdca644da3a687e81b2d24a19bbe797c2538b48595d908e8ff8c82ce9", size = 7389559, upload-time = "2026-11-09T21:55:32.956Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/90/6a/5df578d5787e5d84db9517cd8a13fae66809ba54aebe7525afba5efb747b/pytest_quint_connect-1.4.1-py3-none-any.whl", hash = "sha256:f2f8076f782d1b3fc149f4f3ea05074063377534e6147536030f260b069970e0", size = 88125, upload-time = "2026-11-09T21:55:31.54Z" },
 ]
 
 [[package]]

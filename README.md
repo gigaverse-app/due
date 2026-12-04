@@ -1201,7 +1201,7 @@ dependencies. See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete workflow.
 
 [Integration](package/docs/integration.md) · [Architecture](package/docs/architecture.md) ·
 [Conformance](package/docs/conformance.md) · [Recovery walkthrough](docs/recovery-walkthrough.md) ·
-[Verification](package/docs/verification.md) · [Apache-2.0](package/LICENSE)
+[Verification](package/docs/verification.md) · [Quint contracts](contracts/README.md) · [Apache-2.0](package/LICENSE)
 
 ---
 
