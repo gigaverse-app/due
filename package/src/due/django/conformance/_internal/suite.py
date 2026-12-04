@@ -1185,7 +1185,7 @@ def assert_settlement_wakes_declared_dependents[W: UniverseDurableWork, ResultT]
             dependents[dependent.work] = dependent.work.objects.get(pk=dependent_id)
         make_due(work)
         held.clear()
-        with recording_against_the_ledger(f"{name}: settlement wakes declared dependents") as recorder:
+        with recording_against_the_ledger(f"{name}: settlement wakes declared dependents", mode="pg_locks") as recorder:
             capability.execute_now(work)
         assert_observation(example.observe(), example.expected, because="the wake rides a successful settlement")
         for model, before in dependents.items():
@@ -1196,10 +1196,17 @@ def assert_settlement_wakes_declared_dependents[W: UniverseDurableWork, ResultT]
                 f"{name}: settlement published {published} wake(s) for {label}:{before.pk} "
                 f"in state {before.state}; expected {expected}"
             )
-            ordered = [item.tables for item in recorder.sequences if {upstream_table, table} <= set(item.tables)]
-            assert ordered, f"{name}: positive control: no settlement transaction locked {table}"
-            reversed_order = [tables for tables in ordered if tables.index(table) < tables.index(upstream_table)]
-            assert not reversed_order, f"{name}: {table} was locked before {upstream_table}: {reversed_order}"
+            pair = {upstream_table, table}
+            together = [seq for seq in recorder.sequences if pair.issubset(seq.tables)]
+            assert together, f"{name}: positive control: no settlement transaction locked {upstream_table} and {table}"
+            for seq in together:
+                assert not any(pair <= group for group in seq.unordered_groups), (
+                    f"{name}: PostgreSQL first showed {upstream_table} and {table} in the same statement; "
+                    "their lock order could not be established"
+                )
+                assert seq.tables.index(upstream_table) < seq.tables.index(table), (
+                    f"{name}: {table} was locked before {upstream_table}: {seq.tables}"
+                )
 
 
 def assert_lock_order_is_consistent[W: UniverseDurableWork, ResultT](

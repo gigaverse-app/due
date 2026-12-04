@@ -9,7 +9,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import F
 from django.utils import timezone
 from pytest_obligation.integrations.django.lock_order import assert_consistent_lock_order, record_lock_order
@@ -370,3 +370,19 @@ def test_generated_proof_rejects_a_settlement_that_does_not_wake(monkeypatch: py
     monkeypatch.setattr(PrimitiveEffect, "_wake_dependents", lambda self, work: None)
     with pytest.raises(AssertionError, match="published 0 wake"):
         assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
+
+
+def test_generated_proof_rejects_an_early_shared_lock_on_the_dependent(monkeypatch: pytest.MonkeyPatch) -> None:
+    execute = PrimitiveEffect.execute_now
+
+    def lock_dependent_first(self: PrimitiveEffect, work: PrimitiveWork) -> bool:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT id FROM tests_dependentwork WHERE owner_id = %s FOR SHARE", [work.owner_id])
+            PrimitiveWork.objects.select_for_update().get(pk=work.pk)
+        return execute(self, work)
+
+    monkeypatch.setattr(PrimitiveEffect, "execute_now", lock_dependent_first)
+    with pytest.raises(AssertionError, match="inconsistent row-lock order") as error:
+        assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
+    assert "tests_dependentwork -> tests_primitivework" in str(error.value)

@@ -152,6 +152,11 @@ Import declarations from `due.django.conformance.examples` and enroll through
 | Committed handoff | `handoffs` | Shared commit, callback, broker and external-call interruption histories |
 | Actual process death | `process_handoffs` | Shared process-death oracle, with application-owned child entry points |
 
+The dependent-wake proof samples PostgreSQL relation locks during settlement. It checks
+that the upstream work table was locked in an earlier statement than the dependent
+table, including locks acquired inside raw SQL or triggers. The recorder can only
+establish order across statements.
+
 Use independent observations: product state, provider state, files, or real
 boundary call counters. Work-row success alone cannot establish completion of
 an application effect. Scoped examples may be context managers, keeping provider
