@@ -16,6 +16,7 @@ from pytest_obligation.integrations.django.lock_order import assert_consistent_l
 
 from due.django.capabilities.projection import Projection
 from due.django.capabilities.scheduled import ActionOutcome, ScheduledAction
+from due.django.conformance._internal.suite import _lock_table_names
 from due.django.conformance.suite import DeliveryExample, assert_settlement_wakes_declared_dependents
 from due.django.declarations.dependents import Dependent
 from due.django.models import DurableWorkState
@@ -364,6 +365,29 @@ def primitive_delivery() -> DeliveryExample[PrimitiveWork, str]:
 
 def test_generated_proof_accepts_a_declared_wake() -> None:
     assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
+
+
+def test_generated_proof_resolves_work_tables_in_the_active_schema() -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW search_path")
+        (original_path,) = cursor.fetchone()
+        cursor.execute("CREATE SCHEMA wake_contract")
+        try:
+            cursor.execute("SELECT set_config('search_path', %s, false)", [f"wake_contract, {original_path}"])
+            with connection.schema_editor() as editor:
+                editor.create_model(PrimitiveWork)
+                editor.create_model(DependentWork)
+            # Distinguish the existing public table from its tenant namesake even under this search path.
+            qualified = '"public"."tests_dependentwork"'
+            table = DependentWork._meta.db_table
+            assert _lock_table_names(connection.alias, table, qualified) == {
+                table: f"wake_contract.{table}",
+                qualified: table,
+            }
+            assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
+        finally:
+            cursor.execute("SELECT set_config('search_path', %s, false)", [original_path])
+            cursor.execute("DROP SCHEMA wake_contract CASCADE")
 
 
 def test_generated_proof_rejects_a_settlement_that_does_not_wake(monkeypatch: pytest.MonkeyPatch) -> None:

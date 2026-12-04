@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 from asgiref.sync import AsyncSingleThreadContext
-from django.db import connection, models
+from django.db import connection, connections, models
 from pytest_obligation.binding import is_real_reason
 from pytest_obligation.contract import (
     Claim,
@@ -165,6 +165,7 @@ from due.django.public import (
     UniverseDurableWork,
     database_now,
 )
+from due.django.runtime._sql import write_db_alias
 from due.django.runtime.coordination import CLAIMABLE_STATES, outstanding_work
 from due.django.runtime.registry import DurableWorkRegistration
 from due.django.runtime.tasks import (
@@ -1158,6 +1159,23 @@ def assert_terminal_failure_is_visible_and_rearmable[W: UniverseDurableWork, Res
         ), f"{entry.name}: re-armed work is not selected by production recovery"
 
 
+def _lock_table_names(using: str, *tables: str) -> dict[str, str]:
+    """Resolve Django table identifiers to the relation names emitted by the pg_locks recorder."""
+    db = connections[using]
+    identifiers = [db.ops.quote_name(table) for table in tables]
+    with db.cursor() as cursor:
+        cursor.execute(
+            "SELECT ns.nspname, rel.relname FROM unnest(%s::regclass[]) WITH ORDINALITY AS target(oid, pos) "
+            "JOIN pg_catalog.pg_class rel ON rel.oid = target.oid "
+            "JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace ORDER BY target.pos",
+            [identifiers],
+        )
+        return {
+            requested: table if schema == "public" else f"{schema}.{table}"
+            for requested, (schema, table) in zip(tables, cursor.fetchall(), strict=True)
+        }
+
+
 def assert_settlement_wakes_declared_dependents[W: UniverseDurableWork, ResultT](
     capability: DurableWorkCapability[W, ResultT],
     delivery: Binding[DeliveryExample[W, Any]],
@@ -1172,7 +1190,6 @@ def assert_settlement_wakes_declared_dependents[W: UniverseDurableWork, ResultT]
     dependent's, and none may lock them in the other order.
     """
     name = capability.model._meta.label_lower
-    upstream_table = capability.model._meta.db_table
     with _binding(environment), hold_nudges() as held, _binding(delivery) as example:
         work = example.work
         dependents: dict[type[UniverseDurableWork], DurableWork] = {}
@@ -1185,11 +1202,18 @@ def assert_settlement_wakes_declared_dependents[W: UniverseDurableWork, ResultT]
             dependents[dependent.work] = dependent.work.objects.get(pk=dependent_id)
         make_due(work)
         held.clear()
-        with recording_against_the_ledger(f"{name}: settlement wakes declared dependents", mode="pg_locks") as recorder:
+        using = write_db_alias(capability.model)
+        tables = _lock_table_names(
+            using, capability.model._meta.db_table, *(model._meta.db_table for model in dependents)
+        )
+        upstream_table = tables[capability.model._meta.db_table]
+        with recording_against_the_ledger(
+            f"{name}: settlement wakes declared dependents", using=using, mode="pg_locks"
+        ) as recorder:
             capability.execute_now(work)
         assert_observation(example.observe(), example.expected, because="the wake rides a successful settlement")
         for model, before in dependents.items():
-            label, table = model._meta.label_lower, model._meta.db_table
+            label, table = model._meta.label_lower, tables[model._meta.db_table]
             published = sum(1 for nudge in held if (nudge.work_name, nudge.work_id) == (label, before.pk))
             expected = 0 if before.state == DurableWorkState.QUEUED else 1
             assert published == expected, (
