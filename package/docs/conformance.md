@@ -12,7 +12,7 @@ harness proof, production binding, scoped fault, and expected diagnostic.
 Every sensitivity invocation needs fresh state, including database identities.
 Keep context-managed resources open through the proof. Setup and cleanup failures
 raise `BindingScopeError`; they cannot pass as behavioral regression detection.
-These controls require `pytest-obligation>=0.24.0`. Development and release CI
+These controls use `pytest-obligation>=1.1,<2`. Development and release CI
 install the testing extra from published packages and verify the installed wheel.
 
 Common application bindings and fault controls are available from
@@ -151,6 +151,11 @@ Import declarations from `due.django.conformance.examples` and enroll through
 | Concurrent application changes | `in_flight`, `evidence_confluence`, `convergence` | pytest-obligation's shared interleaving and result-application proofs |
 | Committed handoff | `handoffs` | Shared commit, callback, broker and external-call interruption histories |
 | Actual process death | `process_handoffs` | Shared process-death oracle, with application-owned child entry points |
+
+The dependent-wake proof samples PostgreSQL relation locks during settlement. It checks
+that the upstream work table was locked in an earlier statement than the dependent
+table, including locks acquired inside raw SQL or triggers. The recorder can only
+establish order across statements on distinct physical tables.
 
 Use independent observations: product state, provider state, files, or real
 boundary call counters. Work-row success alone cannot establish completion of
@@ -716,7 +721,7 @@ before the declared wait, so choose an example longer than one second. An absent
 wait preserves the ordinary rejection proof.
 
 This uses the shared provider-wait binding. The testing extra requires
-pytest-obligation 0.26.0, which has the full control set and cost contracts. Native application
+pytest-obligation 1.x, which has the full control set and cost contracts. Native application
 lifecycles can bind `ClassifiedFailure` directly and use the same proof without a
 Due work-table migration. The SDK adapter still owns decoding headers and
 provider reset times; Due owns durable retry scheduling.

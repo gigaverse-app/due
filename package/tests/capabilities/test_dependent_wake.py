@@ -9,13 +9,14 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import F
 from django.utils import timezone
 from pytest_obligation.integrations.django.lock_order import assert_consistent_lock_order, record_lock_order
 
 from due.django.capabilities.projection import Projection
 from due.django.capabilities.scheduled import ActionOutcome, ScheduledAction
+from due.django.conformance._internal.suite import _lock_table_names
 from due.django.conformance.suite import DeliveryExample, assert_settlement_wakes_declared_dependents
 from due.django.declarations.dependents import Dependent
 from due.django.models import DurableWorkState
@@ -366,7 +367,63 @@ def test_generated_proof_accepts_a_declared_wake() -> None:
     assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
 
 
+def test_generated_proof_resolves_work_tables_in_the_active_schema() -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW search_path")
+        (original_path,) = cursor.fetchone()
+        cursor.execute("CREATE SCHEMA wake_contract")
+        try:
+            cursor.execute("SELECT set_config('search_path', %s, false)", [f"wake_contract, {original_path}"])
+            with connection.schema_editor() as editor:
+                editor.create_model(PrimitiveWork)
+                editor.create_model(DependentWork)
+            # Distinguish the existing public table from its tenant namesake even under this search path.
+            qualified = '"public"."tests_dependentwork"'
+            table = DependentWork._meta.db_table
+            assert _lock_table_names(connection.alias, table, qualified) == {
+                table: f"wake_contract.{table}",
+                qualified: table,
+            }
+            assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
+        finally:
+            cursor.execute("SELECT set_config('search_path', %s, false)", [original_path])
+            cursor.execute("DROP SCHEMA wake_contract CASCADE")
+
+
 def test_generated_proof_rejects_a_settlement_that_does_not_wake(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(PrimitiveEffect, "_wake_dependents", lambda self, work: None)
     with pytest.raises(AssertionError, match="published 0 wake"):
+        assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
+
+
+@pytest.mark.parametrize(
+    ("lock_sql", "diagnostic"),
+    [
+        pytest.param(
+            "SELECT id FROM tests_dependentwork WHERE owner_id = %s FOR SHARE",
+            "tests_dependentwork -> tests_primitivework",
+            id="dependent-first",
+        ),
+        pytest.param(
+            "SELECT d.id FROM tests_dependentwork d JOIN tests_primitivework w ON w.owner_id = d.owner_id "
+            "WHERE d.owner_id = %s FOR SHARE OF d, w",
+            "their lock order could not be established",
+            id="both-in-one-statement",
+        ),
+    ],
+)
+def test_generated_proof_requires_an_observable_upstream_first_order(
+    monkeypatch: pytest.MonkeyPatch, lock_sql: str, diagnostic: str
+) -> None:
+    execute = PrimitiveEffect.execute_now
+
+    def lock_before_settlement(self: PrimitiveEffect, work: PrimitiveWork) -> bool:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(lock_sql, [work.owner_id])
+            PrimitiveWork.objects.select_for_update().get(pk=work.pk)
+        return execute(self, work)
+
+    monkeypatch.setattr(PrimitiveEffect, "execute_now", lock_before_settlement)
+    with pytest.raises(AssertionError, match=diagnostic):
         assert_settlement_wakes_declared_dependents(upstream, primitive_delivery)
