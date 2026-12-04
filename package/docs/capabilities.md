@@ -542,6 +542,54 @@ database session before reusing its slot. Different keys, threads, async tasks,
 processes and expired copied contexts cannot borrow another owner's resource.
 The library does not renew leases or repair a failed factory automatically.
 
+### Limiting concurrent executions per key
+
+Declare `concurrency=ConcurrencyLimit(field=..., slots=...)` on a capability to
+run at most a fixed number of executions at once among work rows that share
+`field`'s value, for example two senders per campaign. Rows whose field is
+null are not limited.
+
+```python
+from dataclasses import replace
+from due.django.public import ConcurrencyLimit, postgres_slots
+
+send_chunk = replace(
+    SendChunk.for_work(work=CampaignChunk, policy=policy),
+    concurrency=ConcurrencyLimit(field="campaign", slots=postgres_slots("campaign-senders", limit=2)),
+)
+```
+
+`postgres_slots(name, limit)` holds each slot as a PostgreSQL session advisory
+lock: it is taken without waiting, shared by every process, and released when
+the holder's session ends. `slots` may be any `ExecutionResource` whose value
+has a `number` that is `None` when the key has no free slot, so an application
+that already owns such locks keeps them.
+
+An execution that finds no free slot claims its row as usual and releases it
+for `retry_after` (default five seconds) with `last_error_code` set to
+`concurrency_limit`. No provider call is made and no retry budget is spent.
+When an execution lets go of a slot it acquired, the row of the same key that
+has waited longest is made due and delivered, so waiting rows do not sit out
+the rest of `retry_after` or wait for a recovery tick. The next claim clears
+the marker. A limited capability records its attempt after the slot is held,
+not together with the claim, so the single-statement claim-and-attempt fast
+path does not apply to it.
+
+`capability.drain(key)` runs a key's unfinished rows in the calling process,
+inside one slot: a fast path for the code that has just produced a group of
+rows. Every row still passes the ordinary claim, eligibility and retry policy.
+Rows released for want of a slot run at once; rows that recovery has reserved
+for a delivery, or that return within `linger`, are waited for; anything
+further off is left to recovery. `drain` returns 0 when the key has no free
+slot, and `stop` lets the caller end it early, for example when the owning
+campaign is paused. Recovery remains the owner of liveness: a drain that dies
+loses nothing.
+
+The limit bounds executions, not provider calls: a bulk execution that makes
+several calls holds one slot throughout. It is a scheduling bound, not a
+correctness fence; after a hard network partition PostgreSQL releases a slot
+only when it detects the dead session.
+
 ### Reusing a canonical receipt read
 
 Evidence stores may override `record_and_read(attempt, result)` to return the

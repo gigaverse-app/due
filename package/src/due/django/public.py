@@ -48,6 +48,7 @@ from .capabilities.scheduled import (
     ScheduleResult,
 )
 from .declarations.capture import Capture
+from .declarations.concurrency import ConcurrencyLimit, ConcurrencySlot, ConcurrencySlotLost, postgres_slots
 from .declarations.dependents import Dependent
 from .declarations.eligibility import ExecutionEligibility
 from .declarations.execution_resources import ExecutionResource
@@ -131,6 +132,10 @@ __all__ = [
     "Outcome",
     "StatusMirror",
     "ExternalService",
+    "ConcurrencyLimit",
+    "ConcurrencySlot",
+    "ConcurrencySlotLost",
+    "postgres_slots",
     "ExecutionResource",
     "ContinueAfter",
     "ReopenAfter",
