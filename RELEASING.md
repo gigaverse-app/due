@@ -5,7 +5,7 @@
 Normal feature and fix PRs run the complete `CI` workflow, including the OSS
 application/demo suites. After a successful CI run on the current `main` head,
 Release Please opens or updates one release PR with the accumulated version and
-changelog. Leave that PR open while alpha development continues; ordinary merges
+changelog. Leave that PR open while changes accumulate; ordinary merges
 **do not publish a version**.
 
 The release PR runs the same normal CI. Merging it authorizes publication:
@@ -75,10 +75,8 @@ Conventional Commit titles.
 ## Versions and retries
 
 Release Please calculates SemVer from Conventional Commits: `fix:` and `perf:`
-bump the patch, `feat:` bumps the minor, and breaking changes bump the minor while
-below 1.0. Docs, style, refactoring, tests, build, CI and chore changes do not independently
-request a release unless they declare a breaking change. A `feat:` bumps the minor
-even below 1.0; a breaking change bumps the major once the package reaches 1.0.
+bump the patch, `feat:` bumps the minor, and breaking changes bump the major. Docs, style, refactoring, tests, build, CI and chore changes do not independently
+request a release unless they declare a breaking change.
 `hatch-vcs` derives package versions from Git tags. Untagged source builds as a
 development version; embedded subtrees use the explicit development fallback.
 Neither the package metadata nor the lock needs a version edit on release PRs.

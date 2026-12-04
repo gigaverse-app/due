@@ -151,8 +151,8 @@ The same work-table runtime also supports dependent wakes, discovery from
 persisted facts, execution gates, continuations, status mirrors and captured
 inputs. [Capability guide and executable examples →](package/docs/capabilities.md)
 
-**Alpha, Django-backed.** Extracted from Gigaverse's work-table primitive; the API
-may change before 1.0. Only work-table composition is public. Native-table
+**Stable, Django-backed.** Extracted from Gigaverse's work-table primitive; the public
+API follows SemVer from 1.0. Only work-table composition is public. Native-table
 composition is excluded. [Verification scope and limits →](package/docs/verification.md)
 
 ## Coming from another library?

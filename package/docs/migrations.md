@@ -36,7 +36,7 @@ transactional enqueue; workflow engines provide execution history and orchestrat
 that Due does not replace. For the broader picture, read
 [Due and the Python background-work ecosystem](https://github.com/gigaverse-app/due/blob/main/docs/alternatives.md).
 
-The current package is alpha, requires Python 3.14+, Django >=6.0.8,<7,
+The current package requires Python 3.14+, Django >=6.0.8,<7,
 PostgreSQL and Celery with a broker and recurring recovery. No compatibility
 adapter described in these guides is implemented. Each guide distinguishes
 migration through today's native API from possible future integration.
