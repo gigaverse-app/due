@@ -359,9 +359,61 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  quint-contracts:
+    name: Quint contracts
+    needs: select-tests
+    if: >-
+      ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
+          fromJSON(needs.select-tests.outputs.lanes).quint_contracts)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: due
+          POSTGRES_PASSWORD: due
+          POSTGRES_DB: due
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U due"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DUE_DATABASE_URL: postgresql://due:due@localhost:5432/due
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
+        with:
+          python-version: '3.14'
+          sync-args: --all-packages --only-group contracts
+      - name: Check generated Quint contract drivers
+        run: >-
+          uv run --no-sync pytest-quint-connect codegen --check
+          contracts/claim_and_settlement/quint-connect.json
+      - name: Run Quint behavioral contracts against PostgreSQL
+        run: >-
+          uv run --no-sync pytest -c contracts/quint.ini contracts
+          --quint-require-complete
+      - name: Report Quint contract results
+        if: ${{ always() }}
+        uses: gigaverse-app/pytest-quint-connect/report@v1
+        with:
+          receipts: contracts/.artifacts/quint-connect/results.json
+          readme: contracts/README.md
+          readme-mode: check
+          python-version: '3.14'
+
   validation-gate:
     name: Validation gate
-    needs: [ci-contracts, select-tests, lint, typecheck, test-gates, build]
+    needs: [ci-contracts, select-tests, lint, typecheck, test-gates, build, quint-contracts]
     if: >-
       ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -370,4 +422,4 @@ jobs:
         with:
           needs: ${{ toJSON(needs) }}
           lanes: ${{ needs.select-tests.outputs.lanes || '{}' }}
-          lane-jobs: '{"typecheck":["typecheck"],"build":["wheel"]}'
+          lane-jobs: '{"typecheck":["typecheck"],"build":["wheel"],"quint-contracts":["quint_contracts"]}'

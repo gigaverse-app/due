@@ -188,6 +188,7 @@ class RoutingTests(unittest.TestCase):
                 "typecheck": {"typecheck"},
                 "test-gates": {"library", "integration"},
                 "build": {"wheel"},
+                "quint-contracts": {"quint_contracts"},
                 "validation-gate": {"contracts"},
             },
             ".github/workflows/widget-store.yml": {
@@ -331,6 +332,17 @@ class RoutingTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertIn("contracts", self.selection(path))
+
+    def test_behavioral_quint_contracts_select_quint_contracts(self):
+        for path in (
+            "contracts/claim_and_settlement/claim_and_settlement.qnt",
+            "contracts/claim_and_settlement/quint-connect.json",
+            "contracts/claim_and_settlement/conftest.py",
+            "package/src/due/django/runtime/coordination.py",
+        ):
+            with self.subTest(path=path):
+                edit = (lambda content: content + "\n") if path.endswith(".json") else None
+                self.assertIn("quint_contracts", self.selection(path, edit=edit))
 
     def test_execution_helpers_select_contracts_and_wheel(self):
         self.assertIn("contracts", self.selection("ci_tests/test_routing.py"))

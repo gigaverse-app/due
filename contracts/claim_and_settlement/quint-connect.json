@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "name": "claim-and-settlement",
+  "description": "Single-row claim, queue delivery, crash-recovery lease, stale-worker fencing, supersession, and zero-budget queue-loss recovery on real PostgreSQL.",
+  "module": "claim_and_settlement",
+  "model": "claim_and_settlement.qnt",
+  "invariant": "safeCoordination",
+  "root": "../..",
+  "actions": {
+    "init": "create a fresh PrimitiveOwner and PrimitiveWork row in PostgreSQL at logical clock 0",
+    "claim": "claim_work(PrimitiveWork, work_id, lease_duration=30s) for worker w1 or w2",
+    "dispatch": "dispatch_due_work(PrimitiveWork, publish=..., lease_duration=30s) reserving QUEUED",
+    "acceptDelivery": "accept_delivery(PrimitiveWork, work_id, token, lease_duration=30s) for worker w1 or w2",
+    "advanceClock": "advance the deterministic database test clock by +60s (past the 30s lease)",
+    "reapExpired": "reap_expired_work(PrimitiveWork, max_rearms=2, retry_delay=0s)",
+    "renew": "renew_work(claim, lease_duration=30s) using worker w1 or w2's captured WorkClaim",
+    "complete": "complete_work(claim, finalize=...) writing the finalizer count to PrimitiveOwner in PostgreSQL",
+    "supersede": "supersede_work(PrimitiveWork, work_id, reset_budget=True)",
+    "inspect": "read PrimitiveWork and PrimitiveOwner from PostgreSQL without mutating either row"
+  },
+  "witnesses": [
+    "staleWorkerBlockedAfterReapTest",
+    "supersedeFencesInFlightTest",
+    "expiredButUnreapedStillWinsTest",
+    "lostDeliveryCostsZeroBudgetTest"
+  ],
+  "mutants": [
+    {
+      "name": "drop-fencing-token",
+      "description": "WorkClaim._authority() omits fencing_token so a zombie worker hijacks its successor's claim and runs finalize()"
+    },
+    {
+      "name": "supersede-skips-revision-bump",
+      "description": "supersede_work() resets the row to READY without incrementing desired_revision"
+    },
+    {
+      "name": "reject-expired-unreaped",
+      "description": "WorkClaim.locked_work() rejects an expired claim even before the reaper revokes it (drifting from crash-recovery lease rule 2A)"
+    },
+    {
+      "name": "charge-queued-expiry",
+      "description": "reaping an expired QUEUED delivery spends retry budget (increments rearm_count) instead of recovering transport loss for free"
+    }
+  ],
+  "bounds": {
+    "seed": 17,
+    "max_samples": 300,
+    "max_steps": 12,
+    "n_traces": 32
+  },
+  "sources": [
+    "package/src/due/django/runtime/coordination.py",
+    "package/src/due/django/models.py"
+  ],
+  "attest": {
+    "package": "due",
+    "source": "package/src"
+  },
+  "limits": [
+    "Single work row, two competing workers (w1, w2), max_rearms=2, deterministic virtual database clock, at most 12 steps per sampled history.",
+    "External side-effect evidence (requires_effect_evidence / UNKNOWN reconciliation) is deferred to a separate modular sibling contract.",
+    "ReopenAfter same-revision repair loops are deferred to a separate modular sibling contract.",
+    "Multi-row batch contention, real OS process kills, and real wall-clock concurrency are covered by Due's PostgreSQL conformance and crash suites."
+  ]
+}

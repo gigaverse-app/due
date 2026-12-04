@@ -1,6 +1,7 @@
 """Claim, execution and settlement kernel for work-table effects.
 
-See docs/architecture.md for Due's guarantees and integration boundaries.
+See docs/architecture.md for Due's guarantees and integration boundaries, and
+contracts/claim_and_settlement/ for the executable Quint behavioral contract.
 """
 
 import json
