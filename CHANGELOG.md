@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0](https://github.com/gigaverse-app/due/compare/v0.15.0...v1.0.0) (2026-12-04)
+
+
+### Features
+
+* **testing:** adopt pytest-obligation 1.x ([#229](https://github.com/gigaverse-app/due/issues/229)) ([e3e6743](https://github.com/gigaverse-app/due/commit/e3e6743ac64aa283ee89e1a6b425f5b4d6ec2774))
+
+
+### Documentation
+
+* declare the public API stable at 1.0 ([#231](https://github.com/gigaverse-app/due/issues/231)) ([abbcf44](https://github.com/gigaverse-app/due/commit/abbcf44f1d9d593464055d1561d66e594e5d11c1))
+
 ## [0.15.0](https://github.com/gigaverse-app/due/compare/v0.14.3...v0.15.0) (2026-12-04)
 
 
