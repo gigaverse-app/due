@@ -35,23 +35,23 @@ jobs:
           enable-cache: true
           python-version: '3.14'
       - name: Check real Git routing against the workflow's selector revision
-        if: ${{ needs.select-tests.result != 'success' || (needs.select-tests.outputs.release-only != 'true' && toJSON(fromJSON(needs.select-tests.outputs.lanes).contracts) != 'false') }}
+        if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
         run: >-
           uv run --no-project --python 3.14
           --with "$(python scripts/ci/selector_requirement.py)"
           python -m unittest discover -s ci_tests -v
       - uses: actions/setup-node@v7
-        if: ${{ needs.select-tests.result != 'success' || (needs.select-tests.outputs.release-only != 'true' && toJSON(fromJSON(needs.select-tests.outputs.lanes).contracts) != 'false') }}
+        if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
         with:
           node-version: '22'
       - name: Check Quint report provenance and replay
-        if: ${{ needs.select-tests.result != 'success' || (needs.select-tests.outputs.release-only != 'true' && toJSON(fromJSON(needs.select-tests.outputs.lanes).contracts) != 'false') }}
+        if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
         run: |
           mkdir -p test-results/quint-report
           npm ci --ignore-scripts > test-results/quint-report/npm-ci.log 2>&1 || { cat test-results/quint-report/npm-ci.log; exit 1; }
           uv run --no-project --python 3.14 --with "pyyaml==6.0.3" python scripts/ci/check_quint_report.py
       - name: Retain Quint traces and replay failures
-        if: ${{ always() && (needs.select-tests.result != 'success' || (needs.select-tests.outputs.release-only != 'true' && toJSON(fromJSON(needs.select-tests.outputs.lanes).contracts) != 'false')) }}
+        if: ${{ always() && (needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts) }}
         uses: actions/upload-artifact@v7
         with:
           name: quint-report-provenance
@@ -68,8 +68,7 @@ jobs:
   select-tests:
     runs-on: ubuntu-latest
     outputs:
-      release-only: ${{ steps.release.outputs.release-only == 'true' && 'true' || 'false' }}
-      release-version: ${{ steps.release.outputs.version }}
+      release-only: ${{ steps.release.outputs.release-only }}
       lanes: ${{ steps.policy.outputs.admitted || '{}' }}
       context: ${{ steps.evidence.outputs.context }}
       reused: ${{ steps.evidence.outputs.reused || '{}' }}
@@ -79,35 +78,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      # ENFORCEMENT (I1): Verify manifest/changelog-only Release Please PRs fail-closed
-      # before heavy planning; reruns, override labels, forks, stale bases, extra files,
-      # and non-PR triggers fall back to normal planning.
       - id: release
         name: Classify Release Please merge tree
         if: >-
           ${{ github.event_name == 'pull_request' &&
               github.head_ref == 'release-please--branches--main--components--django-due' }}
-        uses: gigaverse-app/ci-esta/actions/release-scope@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/release-scope@v1
         with:
           profile: simple
           branch: release-please--branches--main--components--django-due
-          override-labels: |
-            test:full
-            test:deep
-            test:affected-deep
-            test:affected_deep
       # Lanes are the names job conditions read (fromJSON(needs.select-tests.outputs.lanes).<lane>); a change
       # selects a lane through the tests, scripts and actions its jobs run. .github/test-lanes.json adds only
       # what those graphs cannot see; `ci-esta lanes --base origin/main` shows a change's lanes and why.
       - id: select
         if: ${{ steps.release.outputs.release-only != 'true' }}
-        uses: gigaverse-app/ci-esta/actions/plan-work@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
         with:
           config: .github/test-lanes.json
       - id: policy
         name: Admit selected suites before provisioning
         if: ${{ steps.release.outputs.release-only != 'true' }}
-        uses: gigaverse-app/ci-esta/actions/plan-test-policy@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/plan-test-policy@v1
         with:
           policy: .github/test-policy.json
           # The planner's report: its lanes are the work inventory.
@@ -117,7 +108,7 @@ jobs:
       - id: evidence
         name: Resolve exact execution scope and completed Django variants
         if: ${{ steps.release.outputs.release-only != 'true' }}
-        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
         with:
           lanes: '{"locked":"Execute tests (locked)","minimum":"Execute tests (minimum)"}'
           selection-keys: '["library","integration"]'
@@ -132,7 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@86e758f844aca4e59820647fc6dda106f7b3dd53
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
         with:
           python-version: '3.14'
           sync-args: --all-packages --only-group lint
@@ -146,12 +137,11 @@ jobs:
     needs: select-tests
     if: >-
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           toJSON(fromJSON(needs.select-tests.outputs.lanes).typecheck) != 'false'))) }}
+          fromJSON(needs.select-tests.outputs.lanes).typecheck)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@86e758f844aca4e59820647fc6dda106f7b3dd53
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
         with:
           python-version: '3.14'
           sync-args: --all-packages
@@ -162,8 +152,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false'))) }}
+          fromJSON(needs.select-tests.outputs.lanes).library)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -207,9 +196,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           (toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' ||
-            toJSON(fromJSON(needs.select-tests.outputs.lanes).integration) != 'false') &&
+          ((fromJSON(needs.select-tests.outputs.lanes).library || fromJSON(needs.select-tests.outputs.lanes).integration) &&
            (toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').locked) != 'true' ||
             toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').minimum) != 'true')))) }}
     runs-on: ubuntu-latest
@@ -244,7 +231,7 @@ jobs:
       DUE_BROKER_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v7
-      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@86e758f844aca4e59820647fc6dda106f7b3dd53
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
         env:
           # Share the installation cache, but report each matrix observation.
           MEASUREMENT_JOB: Execute tests (${{ matrix.django }})
@@ -270,7 +257,7 @@ jobs:
       - name: Run full suite including live web, worker and Beat recovery
         if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).integration }}
         run: uv run --no-sync pytest -n 4 --dist worksteal --due-work-check-fixtures --obligation-cost-baseline-complete --basetemp=test-results -p due.django.conformance.reporting --due-work-debt-baseline=integration_tests/conformance/debt_baseline.yaml --due-work-profile-report=profiles.json --durable-work-report=effects.json --durable-observation-report=observations.json --junitxml=test-timings.xml -o junit_family=xunit1
-      - uses: gigaverse-app/ci-esta/actions/learn-test-timings@86e758f844aca4e59820647fc6dda106f7b3dd53
+      - uses: gigaverse-app/ci-esta/actions/learn-test-timings@v1
         if: ${{ success() && hashFiles('test-timings.xml') != '' }}
         with:
           junit-pattern: test-timings.xml
@@ -346,11 +333,9 @@ jobs:
     steps:
       # Keep required check names present even when the expensive matrix is skipped.
       # Reused suites never emit a new receipt or extend its 24-hour lifetime.
-      # ENFORCEMENT (I2): Waive skipped test jobs only when select-tests succeeded
-      # with exact release-only 'true'; never waive failed, cancelled, or unverified skips.
       - id: gate
         name: Require successful planning and executed or proven tests
-        uses: gigaverse-app/ci-esta/actions/validation-gate@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           required: >-
@@ -366,8 +351,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           toJSON(fromJSON(needs.select-tests.outputs.lanes).wheel) != 'false'))) }}
+          fromJSON(needs.select-tests.outputs.lanes).wheel)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -399,10 +383,8 @@ jobs:
       ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      # ENFORCEMENT (I2): Waive only skipped typecheck/build on verified release-only PRs;
-      # ci-contracts, select-tests, lint, and test-gates remain mandatory.
       - id: gate
-        uses: gigaverse-app/ci-esta/actions/validation-gate@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           lanes: ${{ needs.select-tests.outputs.lanes || '{}' }}

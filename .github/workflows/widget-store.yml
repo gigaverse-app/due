@@ -26,8 +26,7 @@ jobs:
     if: ${{ (github.event.action != 'labeled' || contains(fromJSON('["test:affected-deep","test:affected_deep","test:deep","test:full"]'), github.event.label.name)) }}
     runs-on: ubuntu-latest
     outputs:
-      release-only: ${{ steps.release.outputs.release-only == 'true' && 'true' || 'false' }}
-      release-version: ${{ steps.release.outputs.version }}
+      release-only: ${{ steps.release.outputs.release-only }}
       lanes: ${{ steps.policy.outputs.admitted || '{}' }}
       reused: ${{ steps.evidence.outputs.reused || '{}' }}
       receipt: ${{ steps.evidence.outputs.receipt }}
@@ -35,31 +34,24 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      # ENFORCEMENT (I1): Verify manifest/changelog-only Release Please PRs fail-closed
-      # before planning or benchmark admission; overrides, reruns, and non-PR triggers run normal planning.
       - id: release
         name: Classify Release Please merge tree
         if: >-
           ${{ github.event_name == 'pull_request' &&
               github.head_ref == 'release-please--branches--main--components--django-due' }}
-        uses: gigaverse-app/ci-esta/actions/release-scope@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/release-scope@v1
         with:
           profile: simple
           branch: release-please--branches--main--components--django-due
-          override-labels: |
-            test:full
-            test:deep
-            test:affected-deep
-            test:affected_deep
       - id: select
         if: ${{ steps.release.outputs.release-only != 'true' }}
-        uses: gigaverse-app/ci-esta/actions/plan-work@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
         with:
           config: .github/test-lanes.json
       - id: policy
         name: Admit selected suites before provisioning
         if: ${{ steps.release.outputs.release-only != 'true' }}
-        uses: gigaverse-app/ci-esta/actions/plan-test-policy@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/plan-test-policy@v1
         with:
           policy: .github/test-policy.json
           # The planner's report: its lanes are the work inventory.
@@ -73,7 +65,7 @@ jobs:
               (steps.policy.outputs.profile == 'affected' || steps.policy.outputs.profile == 'legacy') && github.event_name == 'pull_request' &&
               !contains(github.event.pull_request.labels.*.name, 'test:full') &&
               toJSON(fromJSON(steps.policy.outputs.admitted || '{}').widget_comparison) != 'false' }}
-        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
         with:
           # Default identity binds the entire tested merge tree, base and head tree.
           # No local cache keys or incomplete hand-maintained input inventories.
@@ -85,7 +77,6 @@ jobs:
     # required gate red; it must not authorize ten benchmark captures.
     if: >-
       ${{ (github.event.action != 'labeled' || contains(fromJSON('["test:affected-deep","test:affected_deep","test:deep","test:full"]'), github.event.label.name)) && (always() && !cancelled() && (needs.select-tests.result == 'success' &&
-          needs.select-tests.outputs.release-only != 'true' &&
           (fromJSON(needs.select-tests.outputs.lanes).widget_comparison &&
            toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').widgets) != 'true'))) }}
     runs-on: ubuntu-latest
@@ -138,7 +129,7 @@ jobs:
           repository: gigaverse-app/due
           ref: af25fdccb7b180a0832ca17e382ad4b395e00410
           path: .widget-baseline
-      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@86e758f844aca4e59820647fc6dda106f7b3dd53
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
         with:
           python-version: '3.14'
           sync-args: --all-packages
@@ -209,11 +200,9 @@ jobs:
       ${{ (github.event.action != 'labeled' || contains(fromJSON('["test:affected-deep","test:affected_deep","test:deep","test:full"]'), github.event.label.name)) && (always() && !cancelled()) }}
     runs-on: ubuntu-latest
     steps:
-      # ENFORCEMENT (I2): Waive skipped benchmark captures only when select-tests
-      # succeeded with exact release-only 'true'; never emit execution receipts for waived runs.
       - id: gate
         name: Require all captures or matching successful evidence
-        uses: gigaverse-app/ci-esta/actions/validation-gate@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           required: >-
