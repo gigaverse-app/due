@@ -606,6 +606,104 @@ class ReleaseScopeContractTests(unittest.TestCase):
             self.assertEqual(len(cancelled_tests["failed"]), 1)
             self.assertIn("tests was cancelled", cancelled_tests["failed"][0])
 
+            # widget-store.yml comparison-gate never waives failed/cancelled compare or failed select-tests.
+            widget_doc = self._workflow("widget-store.yml")
+            cmp_gate_with = next(
+                step["with"] for step in widget_doc["jobs"]["comparison-gate"]["steps"] if step.get("id") == "gate"
+            )
+            for label, needs, expected in (
+                (
+                    "compare-failed",
+                    {"select-tests": {"result": "success"}, "compare": {"result": "failure"}},
+                    "compare failed",
+                ),
+                (
+                    "widget-planner-failed",
+                    {"select-tests": {"result": "failure"}, "compare": {"result": "skipped"}},
+                    "select-tests failed",
+                ),
+            ):
+                with self.subTest(case=label):
+                    cmp_gate = _run_validation_gate_action(
+                        needs,
+                        summary_path=root / f"{label}.md",
+                        required='{"select-tests":true,"compare":true}',
+                        release_job=cmp_gate_with["release-job"],
+                        release_only="true",
+                        release_waive=cmp_gate_with["release-waive"],
+                    )
+                    self.assertEqual(cmp_gate["outputs"], {"release-only": "false"})
+                    self.assertEqual(len(cmp_gate["failed"]), 1)
+                    self.assertIn(expected, cmp_gate["failed"][0])
+
+    def test_ordinary_docs_only_skips_pass_without_activating_release_waiver(self) -> None:
+        """INVARIANT (I2): Normal non-release lane skips pass with release-only='false' and no waiver summary."""
+        ci_doc = self._workflow("ci.yml")
+        widget_doc = self._workflow("widget-store.yml")
+        test_gate_with = next(
+            step["with"] for step in ci_doc["jobs"]["test-gates"]["steps"] if step.get("id") == "gate"
+        )
+        val_gate_with = next(
+            step["with"] for step in ci_doc["jobs"]["validation-gate"]["steps"] if step.get("id") == "gate"
+        )
+        cmp_gate_with = next(
+            step["with"] for step in widget_doc["jobs"]["comparison-gate"]["steps"] if step.get("id") == "gate"
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            val_gate = _run_validation_gate_action(
+                {
+                    "ci-contracts": {"result": "success"},
+                    "select-tests": {"result": "success"},
+                    "lint": {"result": "success"},
+                    "typecheck": {"result": "skipped"},
+                    "test-gates": {"result": "success"},
+                    "build": {"result": "skipped"},
+                },
+                summary_path=root / "docs-val.md",
+                planner="select-tests",
+                lanes='{"typecheck":false,"wheel":false}',
+                lane_jobs=val_gate_with["lane-jobs"],
+                release_job=val_gate_with["release-job"],
+                release_only="false",
+                release_waive=val_gate_with["release-waive"],
+            )
+            self.assertEqual(val_gate["failed"], [])
+            self.assertEqual(val_gate["outputs"], {"release-only": "false"})
+            self.assertEqual(val_gate["summary"], "")
+
+            test_gate = _run_validation_gate_action(
+                {
+                    "select-tests": {"result": "success"},
+                    "package-export": {"result": "skipped"},
+                    "tests": {"result": "skipped"},
+                },
+                summary_path=root / "docs-test.md",
+                required='{"select-tests":true,"package-export":false,"tests":false}',
+                release_job=test_gate_with["release-job"],
+                release_only="false",
+                release_waive=test_gate_with["release-waive"],
+            )
+            self.assertEqual(test_gate["failed"], [])
+            self.assertEqual(test_gate["outputs"], {"release-only": "false"})
+            self.assertEqual(test_gate["summary"], "")
+
+            cmp_gate = _run_validation_gate_action(
+                {
+                    "select-tests": {"result": "success"},
+                    "compare": {"result": "skipped"},
+                },
+                summary_path=root / "docs-cmp.md",
+                required='{"select-tests":true,"compare":false}',
+                release_job=cmp_gate_with["release-job"],
+                release_only="false",
+                release_waive=cmp_gate_with["release-waive"],
+            )
+            self.assertEqual(cmp_gate["failed"], [])
+            self.assertEqual(cmp_gate["outputs"], {"release-only": "false"})
+            self.assertEqual(cmp_gate["summary"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

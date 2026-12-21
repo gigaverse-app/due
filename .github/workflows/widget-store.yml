@@ -86,7 +86,7 @@ jobs:
     if: >-
       ${{ (github.event.action != 'labeled' || contains(fromJSON('["test:affected-deep","test:affected_deep","test:deep","test:full"]'), github.event.label.name)) && (always() && !cancelled() && (needs.select-tests.result == 'success' &&
           needs.select-tests.outputs.release-only != 'true' &&
-          (toJSON(fromJSON(needs.select-tests.outputs.lanes).widget_comparison) != 'false' &&
+          (fromJSON(needs.select-tests.outputs.lanes).widget_comparison &&
            toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').widgets) != 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
