@@ -68,24 +68,36 @@ jobs:
   select-tests:
     runs-on: ubuntu-latest
     outputs:
-      lanes: ${{ steps.policy.outputs.admitted }}
+      release-only: ${{ steps.release.outputs.release-only }}
+      lanes: ${{ steps.policy.outputs.admitted || '{}' }}
       context: ${{ steps.evidence.outputs.context }}
-      reused: ${{ steps.evidence.outputs.reused }}
+      reused: ${{ steps.evidence.outputs.reused || '{}' }}
       receipt: ${{ steps.evidence.outputs.receipt }}
       django: ${{ steps.evidence.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - id: release
+        name: Classify Release Please merge tree
+        if: >-
+          ${{ github.event_name == 'pull_request' &&
+              github.head_ref == 'release-please--branches--main--components--django-due' }}
+        uses: gigaverse-app/ci-esta/actions/release-scope@v1
+        with:
+          profile: simple
+          branch: release-please--branches--main--components--django-due
       # Lanes are the names job conditions read (fromJSON(needs.select-tests.outputs.lanes).<lane>); a change
       # selects a lane through the tests, scripts and actions its jobs run. .github/test-lanes.json adds only
       # what those graphs cannot see; `ci-esta lanes --base origin/main` shows a change's lanes and why.
       - id: select
+        if: ${{ steps.release.outputs.release-only != 'true' }}
         uses: gigaverse-app/ci-esta/actions/plan-work@v1
         with:
           config: .github/test-lanes.json
       - id: policy
         name: Admit selected suites before provisioning
+        if: ${{ steps.release.outputs.release-only != 'true' }}
         uses: gigaverse-app/ci-esta/actions/plan-test-policy@v1
         with:
           policy: .github/test-policy.json
@@ -95,6 +107,7 @@ jobs:
           affected: ${{ steps.select.outputs.lanes }}
       - id: evidence
         name: Resolve exact execution scope and completed Django variants
+        if: ${{ steps.release.outputs.release-only != 'true' }}
         uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
         with:
           lanes: '{"locked":"Execute tests (locked)","minimum":"Execute tests (minimum)"}'
@@ -320,15 +333,19 @@ jobs:
     steps:
       # Keep required check names present even when the expensive matrix is skipped.
       # Reused suites never emit a new receipt or extend its 24-hour lifetime.
-      - name: Require successful planning and executed or proven tests
+      - id: gate
+        name: Require successful planning and executed or proven tests
         uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           required: >-
-            {"select-tests":true,"package-export":${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).library }},"tests":${{ needs.select-tests.result != 'success' ||
-              ((fromJSON(needs.select-tests.outputs.lanes).library || fromJSON(needs.select-tests.outputs.lanes).integration) &&
+            {"select-tests":true,"package-export":${{ needs.select-tests.result != 'success' || toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' }},"tests":${{ needs.select-tests.result != 'success' ||
+              ((toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' || toJSON(fromJSON(needs.select-tests.outputs.lanes).integration) != 'false') &&
                (toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').locked) != 'true' ||
                 toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').minimum) != 'true')) }}}
+          release-job: select-tests
+          release-only: ${{ needs.select-tests.outputs.release-only }}
+          release-waive: '["package-export","tests"]'
 
   build:
     needs: select-tests
@@ -366,8 +383,12 @@ jobs:
       ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: gigaverse-app/ci-esta/actions/validation-gate@v1
+      - id: gate
+        uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           lanes: ${{ needs.select-tests.outputs.lanes || '{}' }}
           lane-jobs: '{"typecheck":["typecheck"],"build":["wheel"]}'
+          release-job: select-tests
+          release-only: ${{ needs.select-tests.outputs.release-only }}
+          release-waive: '["typecheck","build"]'

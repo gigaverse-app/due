@@ -26,19 +26,31 @@ jobs:
     if: ${{ (github.event.action != 'labeled' || contains(fromJSON('["test:affected-deep","test:affected_deep","test:deep","test:full"]'), github.event.label.name)) }}
     runs-on: ubuntu-latest
     outputs:
-      lanes: ${{ steps.policy.outputs.admitted }}
-      reused: ${{ steps.evidence.outputs.reused }}
+      release-only: ${{ steps.release.outputs.release-only }}
+      lanes: ${{ steps.policy.outputs.admitted || '{}' }}
+      reused: ${{ steps.evidence.outputs.reused || '{}' }}
       receipt: ${{ steps.evidence.outputs.receipt }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - id: release
+        name: Classify Release Please merge tree
+        if: >-
+          ${{ github.event_name == 'pull_request' &&
+              github.head_ref == 'release-please--branches--main--components--django-due' }}
+        uses: gigaverse-app/ci-esta/actions/release-scope@v1
+        with:
+          profile: simple
+          branch: release-please--branches--main--components--django-due
       - id: select
+        if: ${{ steps.release.outputs.release-only != 'true' }}
         uses: gigaverse-app/ci-esta/actions/plan-work@v1
         with:
           config: .github/test-lanes.json
       - id: policy
         name: Admit selected suites before provisioning
+        if: ${{ steps.release.outputs.release-only != 'true' }}
         uses: gigaverse-app/ci-esta/actions/plan-test-policy@v1
         with:
           policy: .github/test-policy.json
@@ -49,7 +61,8 @@ jobs:
       - id: evidence
         name: Find successful captures of these exact inputs
         if: >-
-          ${{ (steps.policy.outputs.profile == 'affected' || steps.policy.outputs.profile == 'legacy') && github.event_name == 'pull_request' &&
+          ${{ steps.release.outputs.release-only != 'true' &&
+              (steps.policy.outputs.profile == 'affected' || steps.policy.outputs.profile == 'legacy') && github.event_name == 'pull_request' &&
               !contains(github.event.pull_request.labels.*.name, 'test:full') &&
               toJSON(fromJSON(steps.policy.outputs.admitted || '{}').widget_comparison) != 'false' }}
         uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
@@ -187,14 +200,18 @@ jobs:
       ${{ (github.event.action != 'labeled' || contains(fromJSON('["test:affected-deep","test:affected_deep","test:deep","test:full"]'), github.event.label.name)) && (always() && !cancelled()) }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require all captures or matching successful evidence
+      - id: gate
+        name: Require all captures or matching successful evidence
         uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
-          needs: '{"compare":${{ toJSON(needs.compare) }}}'
+          needs: ${{ toJSON(needs) }}
           required: >-
-            {"compare":${{ needs.select-tests.result != 'success' ||
-              (fromJSON(needs.select-tests.outputs.lanes).widget_comparison &&
+            {"select-tests":true,"compare":${{ needs.select-tests.result != 'success' ||
+              (toJSON(fromJSON(needs.select-tests.outputs.lanes).widget_comparison) != 'false' &&
                toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').widgets) != 'true') }}}
+          release-job: select-tests
+          release-only: ${{ needs.select-tests.outputs.release-only }}
+          release-waive: '["compare"]'
       # Only actual complete execution establishes proof. A reused or empty run
       # cannot renew the 24-hour evidence lifetime or hide missing captures.
       - name: 'PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}'
