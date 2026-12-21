@@ -212,7 +212,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_workflow_edits_always_validate_the_complete_execution_contract(self):
         def bump(text):
-            return re.sub(r"(plan-work@)v[0-9]+(?:\.[0-9]+)*", r"\g<1>v99", text)
+            return re.sub(r"(plan-work@)(?:v[0-9]+(?:\.[0-9]+)*|[0-9a-f]{40})", r"\g<1>v99", text)
 
         for path in (".github/workflows/ci.yml", ".github/workflows/widget-store.yml"):
             # A new planner revision may select differently: it re-plans every lane, the contracts included.

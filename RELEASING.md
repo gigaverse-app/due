@@ -8,7 +8,12 @@ Release Please opens or updates one release PR with the accumulated version and
 changelog. Leave that PR open while changes accumulate; ordinary merges
 **do not publish a version**.
 
-The release PR runs the same normal CI. Merging it authorizes publication:
+Verified Release Please pull requests that update only `.release-please-manifest.json`
+and `CHANGELOG.md` use CI-esta's `release-scope` (`simple` profile) and native
+`validation-gate` release waiver to skip redundant planning, typecheck, test, build,
+and benchmark suites while keeping `lint`, workflow/docs integrity checks, override
+labels (`test:*`), explicit reruns, and fail-closed fallbacks enforced. Merging the
+release PR authorizes publication:
 
 1. Normal CI tests the merged commit on `main`.
 2. `Release` runs after CI succeeds, creates `vX.Y.Z` and the GitHub release,
