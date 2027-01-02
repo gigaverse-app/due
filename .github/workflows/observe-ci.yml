@@ -3,7 +3,7 @@ name: CI observability
 on:
   workflow_run:
     workflows: [CI, Widget Store comparison]
-    types: [completed]
+    types: [requested, completed]
 
 permissions:
   contents: read
@@ -12,16 +12,58 @@ permissions:
   pull-requests: write # Posts the CI-esta sticky.
 
 jobs:
+  report-start:
+    name: CI report start
+    if: ${{ github.event.action == 'requested' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.name == 'CI' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    concurrency:
+      group: ci-esta-publish-${{ github.repository }}-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
+      cancel-in-progress: false
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          run-attempt: ${{ github.event.workflow_run.run_attempt }}
+          commit-sha: ${{ github.event.workflow_run.head_sha }}
+          pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}
+          required-gates-json: '[{"kind":"actions_job","job_name":"Validation gate"}]'
+          post-sticky: 'true'
+          sticky-key: CI
+          append-summary: 'false'
+          sticky-phase: start
+
   report:
-    uses: gigaverse-app/ci-esta/.github/workflows/report.yml@v1
-    with:
-      run-id: ${{ github.event.workflow_run.id }}
-      run-attempt: ${{ github.event.workflow_run.run_attempt }}
-      head-sha: ${{ github.event.workflow_run.head_sha }}
-      pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}
-      # One sticky per pull request: CI's lane plan already covers widget_comparison;
-      # the Widget Store report stays in its job summary and artifact.
-      post-sticky: ${{ github.event.workflow_run.name == 'CI' }}
-      sticky-key: ${{ github.event.workflow_run.name }}
-      required-gates-json: ${{ github.event.workflow_run.name == 'CI' && '[{"kind":"actions_job","job_name":"Validation gate"}]' || '[{"kind":"actions_job","job_name":"Widget comparison gate"}]' }}
-      analyze-critical-path: true
+    name: CI report
+    if: ${{ github.event.action == 'completed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: ci-esta-publish-${{ github.repository }}-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
+      cancel-in-progress: false
+    steps:
+      - uses: gigaverse-app/ci-esta/actions/ci-observability@v1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          run-attempt: ${{ github.event.workflow_run.run_attempt }}
+          commit-sha: ${{ github.event.workflow_run.head_sha }}
+          pull-request-number: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || '') }}
+          # One sticky per pull request: CI's lane plan already covers widget_comparison;
+          # the Widget Store report stays in its job summary and artifact.
+          post-sticky: ${{ github.event.workflow_run.name == 'CI' }}
+          sticky-key: ${{ github.event.workflow_run.name }}
+          required-gates-json: ${{ github.event.workflow_run.name == 'CI' && '[{"kind":"actions_job","job_name":"Validation gate"}]' || '[{"kind":"actions_job","job_name":"Widget comparison gate"}]' }}
+          analyze-critical-path: 'true'
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: ci-report-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: |
+            ci-observability.json
+            ci-observability.md
+            ci-observability.prom
+          if-no-files-found: error
+          retention-days: 30

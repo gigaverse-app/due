@@ -21,7 +21,10 @@ from ci_esta.testing.workflow_policy import (
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 GATES = {
-    "ci.yml": {"test-gates": {"package-export", "tests"}, "validation-gate": {"typecheck", "build"}},
+    "ci.yml": {
+        "test-gates": {"package-export", "tests"},
+        "validation-gate": {"typecheck", "package-export", "tests", "build"},
+    },
     "widget-store.yml": {"comparison-gate": {"compare"}},
 }
 

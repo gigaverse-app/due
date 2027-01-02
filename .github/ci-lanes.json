@@ -1,0 +1,46 @@
+{
+  "global_inputs": [
+    ".github/workflows/ci.yml",
+    ".github/ci-lanes.json",
+    ".github/test-lanes.json",
+    ".github/test-policy.json",
+    ".python-version",
+    "pyproject.toml",
+    "package/pyproject.toml",
+    "uv.lock",
+    "obligation_cost_baseline.yaml",
+    "package/obligation_cost_baseline.yaml"
+  ],
+  "lanes": {
+    "library": {
+      "inputs": [
+        "package/**"
+      ]
+    },
+    "integration": {
+      "inputs": [
+        "package/**",
+        "integration_tests/**",
+        "examples/**",
+        "scripts/**"
+      ]
+    },
+    "typecheck": {
+      "inputs": [
+        "package/**",
+        "integration_tests/**",
+        "examples/**",
+        "scripts/**"
+      ]
+    },
+    "wheel": {
+      "inputs": [
+        "package/**",
+        "scripts/ci/check_metadata.py",
+        "scripts/check_wheel.py",
+        "scripts/check_published_testing_wheel.py",
+        "scripts/check_testing_wheel.py"
+      ]
+    }
+  }
+}

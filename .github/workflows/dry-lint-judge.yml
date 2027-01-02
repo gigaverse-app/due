@@ -15,6 +15,7 @@ jobs:
   judge:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # Only trusted default-branch settings and baseline; fork code is artifact data.
       - uses: actions/checkout@v7

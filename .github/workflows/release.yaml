@@ -42,6 +42,7 @@ jobs:
       && github.event.workflow_run.head_repository.full_name == github.repository
     environment: release-automation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -83,6 +84,7 @@ jobs:
         || github.event_name == 'workflow_dispatch'
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
@@ -171,6 +173,7 @@ jobs:
       always() && needs.build.result == 'success'
       && (github.event_name == 'workflow_run' || inputs.index == 'pypi')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/project/django-due/${{ needs.build.outputs.version }}/
@@ -189,6 +192,7 @@ jobs:
       always() && needs.build.result == 'success'
       && github.event_name == 'workflow_dispatch' && inputs.index == 'testpypi'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: testpypi
       url: https://test.pypi.org/project/django-due/${{ needs.build.outputs.version }}/
@@ -207,6 +211,7 @@ jobs:
     needs: [build, publish-pypi]
     if: always() && needs.publish-pypi.result == 'success' && needs.build.outputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

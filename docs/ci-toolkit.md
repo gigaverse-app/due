@@ -3,14 +3,27 @@
 This repository uses pytest-selective to decide which complete validation lanes
 are affected. Routing regressions follow their declared execution inputs;
 metadata checks always run. An aggregate
-`Validation gate` checks every prerequisite and accepts a skipped runtime lane
-only when the planner explicitly returned boolean `false` for its inputs.
+`Validation gate` checks every prerequisite directly—including `package-export`
+and `tests` alongside `test-gates`—and accepts a skipped runtime lane only when
+the planner explicitly returned boolean `false` for its inputs (either because
+the lane was unaffected or because `resolve-lane-evidence` proved matching
+per-lane receipts from `.github/ci-lanes.json`).
 
-The completed-run CI-esta observer reads that stable gate, rather than optional
-matrix cells. It computes the observed dependency chain, execution-only critical
-path and execution slack from the source workflow's `needs` graph. Its separate
-job cannot delay validation. The report distinguishes execution time from delays
-after prerequisites; those delays are not all runner queue time.
+The completed-run CI-esta observer (`observe-ci.yml`) tracks both `requested`
+and `completed` events under a shared per-branch concurrency group, posting the
+live PR sticky for `CI` (`Validation gate`) and keeping `Widget Store comparison`
+reports in its job summary and artifacts. Its separate job cannot delay
+validation. The report distinguishes execution time from delays after
+prerequisites; those delays are not all runner queue time.
+
+Database and broker tests in `ci.yml` start runner-local native PostgreSQL 17
+(`setup-native-postgres@v1`) and native Redis instead of Docker service
+containers, measure runner CPU via `measure-runner-cpu@v1`, and re-run
+previously failed test files first on pull requests via
+`resolve-previous-failures@v1` before executing the complete conformance suites.
+CI workflow/action linting uses `collect-ci-changes@v1` and `lint-ci-code@v1`,
+and `.github/workflows/weekly-checkpoint.yml` dispatches complete weekly
+validation checkpoints.
 
 Ordinary environment setup uses the shared exact `.venv` cache. The key includes
 Python, platform, workspace manifests and install groups. Restores are checked
