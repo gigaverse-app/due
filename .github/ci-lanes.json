@@ -27,6 +27,9 @@
     },
     "typecheck": {
       "inputs": [
+        "**/*.py",
+        "**/*.pyi",
+        "**/pyrefly.toml",
         "package/**",
         "integration_tests/**",
         "examples/**",

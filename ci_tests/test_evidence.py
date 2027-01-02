@@ -2,6 +2,7 @@
 # Reads the evidence step of the workflow and the per-lane input inventory.
 # gv:test-dependency: .github/workflows/ci.yml
 # gv:test-dependency: .github/ci-lanes.json
+# gv:test-dependency: .github/test-lanes.json
 
 import json
 import os
@@ -207,3 +208,10 @@ console.log(JSON.stringify(admittedLanes(
         self.assertEqual(resolved["status"], "ok", resolved)
         self.assertEqual(resolved["failures"], {}, resolved)
         self.assertEqual(set(resolved["identities"]), set(json.loads(step["with"]["lanes"])))
+
+        ci_lanes = json.loads(config_text)
+        global_inputs = set(ci_lanes.get("global_inputs", []))
+        self.assertLessEqual({".github/workflows/ci.yml", config_rel, ".github/test-lanes.json"}, global_inputs)
+        test_lanes = json.loads((ROOT / ".github/test-lanes.json").read_text(encoding="utf-8"))
+        pyrefly_rule = next(rule for rule in test_lanes["rules"] if rule["name"] == "pyrefly")
+        self.assertLessEqual(set(pyrefly_rule["when"]), set(ci_lanes["lanes"]["typecheck"]["inputs"]))

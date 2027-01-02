@@ -201,7 +201,7 @@ jobs:
         run: |
           if ! command -v redis-server >/dev/null 2>&1; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends redis-server
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
           fi
           sudo systemctl stop redis-server >/dev/null 2>&1 || true
           sudo pkill -x redis-server >/dev/null 2>&1 || true
@@ -254,7 +254,7 @@ jobs:
         run: |
           if ! command -v redis-server >/dev/null 2>&1; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends redis-server
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
           fi
           sudo systemctl stop redis-server >/dev/null 2>&1 || true
           sudo pkill -x redis-server >/dev/null 2>&1 || true
