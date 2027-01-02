@@ -28,6 +28,7 @@ jobs:
     if: >-
       ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -57,27 +58,34 @@ jobs:
           name: quint-report-provenance
           path: test-results/quint-report/
           if-no-files-found: warn
-      - name: Check aggregate gate against the execution lanes
+      - name: Check aggregate gate and repository CI-esta contracts
         run: >-
           uv run --no-project --python 3.14
-          --with "ci-esta[selection]>=1.12.0,<2.0.0"
-          ci-esta check-workflow --workflow .github/workflows/ci.yml --lanes .github/test-lanes.json
+          --with "ci-esta[selection]>=1.57.0,<2.0.0"
+          bash -e -c "
+          ci-esta check-workflow --workflow .github/workflows/ci.yml --lanes .github/test-lanes.json --gate 'Validation gate' &&
+          ci-esta check-repo --root . --strict
+          "
       - name: Check local documentation links
         run: python scripts/ci/check_docs.py
 
   select-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       release-only: ${{ steps.release.outputs.release-only }}
-      lanes: ${{ steps.policy.outputs.admitted || '{}' }}
+      lanes: ${{ steps.evidence.outputs.admitted-lanes || steps.policy.outputs.admitted || '{}' }}
       context: ${{ steps.evidence.outputs.context }}
       reused: ${{ steps.evidence.outputs.reused || '{}' }}
       receipt: ${{ steps.evidence.outputs.receipt }}
-      django: ${{ steps.evidence.outputs.matrix }}
+      receipts: ${{ steps.evidence.outputs.receipts || '{}' }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: "PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}"
+        if: ${{ github.event_name == 'pull_request' }}
+        run: 'true'
       - id: release
         name: Classify Release Please merge tree
         if: >-
@@ -106,23 +114,31 @@ jobs:
           profile: ${{ inputs.profile }}
           affected: ${{ steps.select.outputs.lanes }}
       - id: evidence
-        name: Resolve exact execution scope and completed Django variants
+        name: Resolve exact execution scope and per-lane evidence
         if: ${{ steps.release.outputs.release-only != 'true' }}
         uses: gigaverse-app/ci-esta/actions/resolve-lane-evidence@v1
         with:
-          lanes: '{"locked":"Execute tests (locked)","minimum":"Execute tests (minimum)"}'
-          selection-keys: '["library","integration"]'
+          lanes: '{"locked":"Execute tests (locked)","minimum":"Execute tests (minimum)","package_export":"Standalone package export","typecheck":"typecheck","build":"build"}'
+          lane-keys: '{"library":["locked","minimum","package_export"],"integration":["locked","minimum"],"typecheck":["typecheck"],"wheel":["build"]}'
+          lanes-config: .github/ci-lanes.json
+          planned-lanes: ${{ steps.policy.outputs.admitted }}
+          selection-keys: '["library","integration","typecheck","wheel"]'
           selection: ${{ steps.policy.outputs.admitted }}
           selection-outcome: ${{ steps.select.outcome }}
           selection-report: test-lanes.json
+          reuse-after-merge: 'true'
+          max-age-hours: '168'
           allow-reuse: >-
-            ${{ (steps.policy.outputs.profile == 'affected' || steps.policy.outputs.profile == 'legacy') && github.event_name == 'pull_request' &&
-                !contains(github.event.pull_request.labels.*.name, 'test:full') }}
+            ${{ (steps.policy.outputs.profile == 'affected' || steps.policy.outputs.profile == 'legacy') &&
+                (github.event_name == 'push' || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test:full'))) }}
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
         with:
           python-version: '3.14'
@@ -130,8 +146,17 @@ jobs:
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pre-commit validate-config
-      - name: Validate GitHub Actions
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+      - id: ci-changes
+        uses: gigaverse-app/ci-esta/actions/collect-ci-changes@v1
+      - name: Lint changed CI workflows, actions and shell
+        if: ${{ steps.ci-changes.outputs.has-files == 'true' }}
+        uses: gigaverse-app/ci-esta/actions/lint-ci-code@v1
+        with:
+          action-files: ${{ steps.ci-changes.outputs.action-files }}
+          workflow-files: ${{ steps.ci-changes.outputs.workflow-files }}
+          shell-files: ${{ steps.ci-changes.outputs.shell-files }}
+          base-sha: ${{ steps.ci-changes.outputs.base-sha }}
+          head-sha: ${{ github.sha }}
 
   typecheck:
     needs: select-tests
@@ -139,6 +164,7 @@ jobs:
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
           fromJSON(needs.select-tests.outputs.lanes).typecheck)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
@@ -146,6 +172,8 @@ jobs:
           python-version: '3.14'
           sync-args: --all-packages
       - run: uv run --no-sync pyrefly check
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').typecheck || 'Uncached validation completed' }}
+        run: 'true'
 
   package-export:
     name: Standalone package export
@@ -155,32 +183,34 @@ jobs:
           fromJSON(needs.select-tests.outputs.lanes).library)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: due
-          POSTGRES_PASSWORD: due
-          POSTGRES_DB: due
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U due"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      DUE_DATABASE_URL: postgresql://due:due@localhost:5432/due
-      DUE_BROKER_URL: redis://localhost:6379/0
+      DUE_DATABASE_URL: postgresql://due:due@127.0.0.1:5432/due
+      DUE_BROKER_URL: redis://127.0.0.1:6379/0
     steps:
+      - uses: gigaverse-app/ci-esta/actions/measure-runner-cpu@v1
       - uses: actions/checkout@v7
+      - uses: gigaverse-app/ci-esta/actions/setup-native-postgres@v1
+        with:
+          version: '17'
+          database: due
+          user: due
+          password: due
+          port: '5432'
+          export-env: 'false'
+      - name: Start native Redis
+        run: |
+          if ! command -v redis-server >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
+          fi
+          sudo systemctl stop redis-server >/dev/null 2>&1 || true
+          sudo pkill -x redis-server >/dev/null 2>&1 || true
+          redis-server --daemonize yes --bind 127.0.0.1 --port 6379 --save "" --appendonly no
+          for _ in $(seq 1 20); do
+            redis-cli -h 127.0.0.1 -p 6379 ping >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          redis-cli -h 127.0.0.1 -p 6379 ping
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.14'
@@ -190,47 +220,50 @@ jobs:
           package_dir=$(mktemp -d)
           git archive HEAD:package | tar -x -C "$package_dir"
           uv run --directory "$package_dir" --extra selftest python -m pytest -n 4 --dist worksteal --due-work-check-fixtures
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').package_export || 'Uncached validation completed' }}
+        run: 'true'
 
   tests:
     name: Execute tests (${{ matrix.django }})
     needs: select-tests
     if: >-
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
-          ((fromJSON(needs.select-tests.outputs.lanes).library || fromJSON(needs.select-tests.outputs.lanes).integration) &&
-           (toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').locked) != 'true' ||
-            toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').minimum) != 'true')))) }}
+          fromJSON(needs.select-tests.outputs.lanes).library ||
+          fromJSON(needs.select-tests.outputs.lanes).integration)) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        django: ${{ fromJSON(needs.select-tests.result == 'success' && needs.select-tests.outputs.django || '["locked","minimum"]') }}
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: due
-          POSTGRES_PASSWORD: due
-          POSTGRES_DB: due
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U due"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+        django: [locked, minimum]
     env:
-      DUE_DATABASE_URL: postgresql://due:due@localhost:5432/due
-      DUE_BROKER_URL: redis://localhost:6379/0
+      DUE_DATABASE_URL: postgresql://due:due@127.0.0.1:5432/due
+      DUE_BROKER_URL: redis://127.0.0.1:6379/0
     steps:
+      - uses: gigaverse-app/ci-esta/actions/measure-runner-cpu@v1
       - uses: actions/checkout@v7
+      - uses: gigaverse-app/ci-esta/actions/setup-native-postgres@v1
+        with:
+          version: '17'
+          database: due
+          user: due
+          password: due
+          port: '5432'
+          export-env: 'false'
+      - name: Start native Redis
+        run: |
+          if ! command -v redis-server >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
+          fi
+          sudo systemctl stop redis-server >/dev/null 2>&1 || true
+          sudo pkill -x redis-server >/dev/null 2>&1 || true
+          redis-server --daemonize yes --bind 127.0.0.1 --port 6379 --save "" --appendonly no
+          for _ in $(seq 1 20); do
+            redis-cli -h 127.0.0.1 -p 6379 ping >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          redis-cli -h 127.0.0.1 -p 6379 ping
       - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
         env:
           # Share the installation cache, but report each matrix observation.
@@ -241,6 +274,41 @@ jobs:
       - name: Exercise the declared Django lower bound
         if: matrix.django == 'minimum'
         run: uv pip install 'django==6.0.8'
+      - id: prev-library-failures
+        name: Resolve previously failed library tests
+        if: ${{ github.event_name == 'pull_request' && (needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).library) }}
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        with:
+          artifact-pattern: pytest-junit-${{ matrix.django }}
+          junit-pattern: '**/library-timings.xml'
+          test-files: pytest
+          working-directory: package
+          output: library-previous-failures.txt
+      - name: Re-run previously failed library tests first
+        if: ${{ steps.prev-library-failures.outputs.has-failures == 'true' }}
+        working-directory: package
+        run: |
+          mapfile -t failed_files < ../library-previous-failures.txt
+          if [ "${#failed_files[@]}" -gt 0 ]; then
+            ../.venv/bin/python -m pytest -n 4 --dist worksteal --junitxml=../library-timings.xml "${failed_files[@]}"
+          fi
+      - id: prev-integration-failures
+        name: Resolve previously failed integration tests
+        if: ${{ github.event_name == 'pull_request' && (needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).integration) }}
+        uses: gigaverse-app/ci-esta/actions/resolve-previous-failures@v1
+        with:
+          artifact-pattern: pytest-junit-${{ matrix.django }}
+          junit-pattern: '**/test-timings.xml'
+          test-files: pytest
+          working-directory: '.'
+          output: integration-previous-failures.txt
+      - name: Re-run previously failed integration tests first
+        if: ${{ steps.prev-integration-failures.outputs.has-failures == 'true' }}
+        run: |
+          mapfile -t failed_files < integration-previous-failures.txt
+          if [ "${#failed_files[@]}" -gt 0 ]; then
+            uv run --no-sync pytest -n 4 --dist worksteal --basetemp=test-results-canary --junitxml=test-timings.xml -o junit_family=xunit1 "${failed_files[@]}"
+          fi
       - name: Run library controls without demo applications
         if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).library }}
         working-directory: package
@@ -314,12 +382,18 @@ jobs:
             library-timings.xml
             test-results/**/*.log
           if-no-files-found: error
-      - name: 'PR evidence #${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }}'
-        if: ${{ github.event_name == 'pull_request' }}
-        run: echo 'All admitted tests, conformance checks and artifact uploads passed.'
-      - name: ${{ needs.select-tests.outputs.receipt || 'No execution receipt' }}
-        if: ${{ needs.select-tests.result == 'success' && needs.select-tests.outputs.receipt != '' }}
-        run: echo 'Recording completed execution for this Django variant and tested tree.'
+      - name: Upload JUnit results for failed-first re-checks
+        uses: actions/upload-artifact@v7
+        if: ${{ always() && (hashFiles('library-timings.xml') != '' || hashFiles('test-timings.xml') != '') }}
+        with:
+          name: pytest-junit-${{ matrix.django }}
+          path: |
+            library-timings.xml
+            test-timings.xml
+          if-no-files-found: warn
+          retention-days: 7
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}')[matrix.django] || 'Uncached validation completed' }}
+        run: 'true'
 
   test-gates:
     name: tests (${{ matrix.django }})
@@ -327,22 +401,20 @@ jobs:
     if: >-
       ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     strategy:
       matrix:
         django: [locked, minimum]
     steps:
       # Keep required check names present even when the expensive matrix is skipped.
-      # Reused suites never emit a new receipt or extend its 24-hour lifetime.
+      # Reused suites never emit a new receipt or extend its freshness window.
       - id: gate
         name: Require successful planning and executed or proven tests
         uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           required: >-
-            {"select-tests":true,"package-export":${{ needs.select-tests.result != 'success' || toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' }},"tests":${{ needs.select-tests.result != 'success' ||
-              ((toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' || toJSON(fromJSON(needs.select-tests.outputs.lanes).integration) != 'false') &&
-               (toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').locked) != 'true' ||
-                toJSON(fromJSON(needs.select-tests.outputs.reused || '{}').minimum) != 'true')) }}}
+            {"select-tests":true,"package-export":${{ needs.select-tests.result != 'success' || toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' }},"tests":${{ needs.select-tests.result != 'success' || toJSON(fromJSON(needs.select-tests.outputs.lanes).library) != 'false' || toJSON(fromJSON(needs.select-tests.outputs.lanes).integration) != 'false' }}}
           release-job: select-tests
           release-only: ${{ needs.select-tests.outputs.release-only }}
           release-waive: '["package-export","tests"]'
@@ -353,6 +425,7 @@ jobs:
       ${{ (always() && !cancelled() && (needs.select-tests.result != 'success' ||
           fromJSON(needs.select-tests.outputs.lanes).wheel)) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -375,20 +448,23 @@ jobs:
           name: distributions
           path: dist/
           if-no-files-found: error
+      - name: ${{ fromJSON(needs.select-tests.outputs.receipts || '{}').build || 'Uncached validation completed' }}
+        run: 'true'
 
   validation-gate:
     name: Validation gate
-    needs: [ci-contracts, select-tests, lint, typecheck, test-gates, build]
+    needs: [ci-contracts, select-tests, lint, typecheck, package-export, tests, test-gates, build]
     if: >-
       ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - id: gate
         uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           lanes: ${{ needs.select-tests.outputs.lanes || '{}' }}
-          lane-jobs: '{"typecheck":["typecheck"],"build":["wheel"]}'
+          lane-jobs: '{"typecheck":["typecheck"],"package-export":["library"],"tests":["library","integration"],"build":["wheel"]}'
           release-job: select-tests
           release-only: ${{ needs.select-tests.outputs.release-only }}
-          release-waive: '["typecheck","build"]'
+          release-waive: '["typecheck","package-export","tests","build"]'
